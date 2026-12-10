@@ -5,8 +5,11 @@ import gc
 def setup_model(model_path):
     model_type = AutoConfig.from_pretrained(model_path).model_type
     tokenizer = AutoTokenizer.from_pretrained(model_path)
-    if model_type == "llama":
-        tokenizer.pad_token = tokenizer.eos_token
+    if tokenizer.pad_token is None:
+        if tokenizer.eos_token is not None:
+            tokenizer.pad_token = tokenizer.eos_token
+        else:
+            tokenizer.add_special_tokens({'pad_token': '[PAD]'})
 
     lm = LanguageModel(
         model_path, tokenizer=tokenizer, device_map="cuda:0", attn_implementation="eager"
