@@ -1,5 +1,14 @@
 import argparse
 
+
+def int_tuple(s):
+    """Parse a comma-separated string like '3,5,7' into a tuple of ints: (3, 5, 7)."""
+    try:
+        return tuple(int(x) for x in s.split(',') if x.strip())
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"Expected comma-separated integers, got '{s}'")
+
+
 def create_parser():
     parser = argparse.ArgumentParser(
                     description='Command line arguments.',
@@ -23,13 +32,10 @@ def create_parser():
     parser.add_argument('--sample_start', type=int, default=None)
     parser.add_argument('--sample_end', type=int, default=None)
     
-    # Start and end token positions for path tracing
+    # Path tracing args
     parser.add_argument('--start_pos', type=int, default=9)
     parser.add_argument('--end_pos', type=int, default=-1)
-    parser.add_argument('--src_token_t1', type=int, default=None)
-    parser.add_argument('--src_token_t2', type=int, default=None)
-    parser.add_argument('--k', type=int, default=None)
-    parser.add_argument('--threshold_rank', type=int, default=100)
+    parser.add_argument('--k', type=int, default=1)
 
     # Dataset sample index for path tracing (iteration over samples is done in bash script)
     parser.add_argument('--tracing_sample_idx', type=int, default=0)
@@ -42,5 +48,40 @@ def create_parser():
     parser.add_argument('--make_dataset', action="store_true")
     parser.add_argument('--do_probe', action="store_true")
     parser.add_argument('--plot_lda_clusters', action="store_true")
+
+    # Functional comparison args
+    parser.add_argument('--threshold_rank', type=int, default=1000)
+    parser.add_argument('--start_layer_m1', type=int, default=0)
+    parser.add_argument('--end_layer_m1', type=int, default=-1)
+    parser.add_argument('--start_layer_m2', type=int, default=0)
+    parser.add_argument('--end_layer_m2', type=int, default=-1)
+    parser.add_argument('--src_token_t1', type=int, default=None)
+    parser.add_argument('--src_token_t2', type=int, default=None)
+    parser.add_argument('--comparison_axis', type=str, choices=['model', 'task'], default=None)
+    parser.add_argument('--comparison_models', type=int, nargs='+', default=None)
+
+    # Structural comparison experiments
+    parser.add_argument('--query_tok_t1', type=int, default=None)
+    parser.add_argument('--query_tok_t2', type=int, default=None)
+    parser.add_argument('--k_value_1', type=int, default=None)
+    parser.add_argument('--k_value_2', type=int, default=None)
+    parser.add_argument('--jaccard_th', type=float, default=0.1)
+
+    # Fine-tuning experiments
+    parser.add_argument('--num_train', type=int, default=None)
+    parser.add_argument('--num_epochs', type=int, default=1)
+    parser.add_argument('--batch_size', type=int, default=1)
+    parser.add_argument('--seed', type=int, default=1234)
+    parser.add_argument('--learn_rate', type=float, default=1e-5)
+
+    # Graphing args
+    parser.add_argument('--graph_name', type=str, default="graph")
+    parser.add_argument('--normalize', action="store_true")
+    parser.add_argument('--tasks', type=str, choices=["contrastive", "bigbench"])
+    parser.add_argument('--model_group', type=str)
+    parser.add_argument('--model_list', type=str, nargs='+')
+    parser.add_argument('--scores_type', type=str, choices=["logits", "rank"])
+    parser.add_argument('--comparison', type=str, choices=["pt-to", "pt-it", "to"])
+    parser.add_argument('--base_patching', action="store_true")
     
     return parser
