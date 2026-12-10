@@ -1,8 +1,12 @@
+import os
+
+from dotenv import load_dotenv
 import numpy as np
 import sklearn
 import torch
 from openai import OpenAI
 
+load_dotenv()
 
 # Compute rr of a single sample, given token_probs of final generation token pos
 def compute_rr(token_probs, correct_token_id, model, max_rank=100):
@@ -108,7 +112,7 @@ def judge_accuracy(batched_outputs, batched_instructions, task):
     decisions = []
 
     # Set up API client
-    client = OpenAI()
+    client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
 
     for batch_idx in range(len(batched_outputs)):
         output_batch = batched_outputs[batch_idx]
