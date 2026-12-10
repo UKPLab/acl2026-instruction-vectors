@@ -6,17 +6,22 @@ def create_parser():
                 )
     
     # General model and inference params
-    parser.add_argument('--model_idx', type=int, default=19)
+    parser.add_argument('--model_idx', type=int, default=0)
+    parser.add_argument('--donor_model_idx', type=int, default=None)
     parser.add_argument('--task', type=str, default=None)
     parser.add_argument('--subtask', type=str, default="")
     parser.add_argument('--num_samples', type=int, default=None)
     parser.add_argument('--max_rank', type=int, default=1000)
     parser.add_argument('--test_batch_size', type=int, default=5)
     parser.add_argument('--max_tokens', type=int, default=5)
+    parser.add_argument('--slurm_job_id', type=int, default=None)
 
     # Activation patching args
     parser.add_argument('--cache_prompt_idx', type=int, default=0)
     parser.add_argument('--num_choices', type=int, default=2, choices=[2, 3])
+    parser.add_argument('--custom_combinations', type=int_tuple, nargs='+', default=None)
+    parser.add_argument('--sample_start', type=int, default=None)
+    parser.add_argument('--sample_end', type=int, default=None)
     
     # Start and end token positions for path tracing
     parser.add_argument('--start_pos', type=int, default=9)

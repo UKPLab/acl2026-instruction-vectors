@@ -1,6 +1,7 @@
 """
 Specify model information.
 """
+from src import SCRATCH_ROOT
 from src.args import create_parser
 
 # Set project args
@@ -8,8 +9,8 @@ parser = create_parser()
 args = parser.parse_args()
 
 # Get model info
-model_info = [# repo name, outfile name, num_layers
-        ["openai-community/gpt2", "gpt2", 12],
+all_models = [# repo name, outfile name, num_layers
+        ["openai-community/gpt2", "gpt2", 12, "gpt2"],
         ["Qwen/Qwen2.5-0.5B", "qwen2.5-0.5b", 24, "qwen"],                              # 1
         ["Qwen/Qwen2.5-0.5B-Instruct", "qwen2.5-0.5b-instruct", 24, "qwen"],            # 2
         ["Qwen/Qwen2.5-3B", "qwen2.5-3b", 24, "qwen"],                                  # 3
@@ -37,8 +38,29 @@ model_info = [# repo name, outfile name, num_layers
         ["allenai/Olmo-3-1025-7B", "olmo3-7b", 32, "olmo"],          # 25
         ["allenai/Olmo-3-7B-Instruct-SFT", "olmo3-7bi-sft", 32, "olmo"],  # 26
         ["allenai/Olmo-3-7B-Instruct-DPO", "olmo3-7bi-dpo", 32, "olmo"],  # 27
-        ][args.model_idx]
+        ["EleutherAI/pythia-70m", "pythia-70m", 6, "pythia"], # 28
+        ["EleutherAI/pythia-160m", "pythia-160m", 12, "pythia"], # 29
+        ["EleutherAI/pythia-410m", "pythia-410m", 24, "pythia"], # 30
+        ["EleutherAI/pythia-1b", "pythia-1b", 16, "pythia"], # 31
+        ["EleutherAI/pythia-1.4b", "pythia-1.4b", 24, "pythia"], # 32
+        ["EleutherAI/pythia-6.9b", "pythia-6.9b", 32, "pythia"], # 33
+
+        # SFT models
+        [f"{SCRATCH_ROOT}/experiments/saved_models/20260831_123840", "pythia-70m-sft", 6, "pythia"], # 35
+        [f"{SCRATCH_ROOT}/experiments/saved_models/20260831_120534", "pythia-160m-sft", 12, "pythia"], # 36
+        [f"{SCRATCH_ROOT}/experiments/saved_models/20260831_142852", "pythia-410m-sft", 24, "pythia"], # 37
+        [f"{SCRATCH_ROOT}experiments/saved_models/20261107_103601", "pythia-1b-sft", 16, "pythia"], # 38
+        ]
+
+model_info = all_models[args.model_idx]
 model_name = model_info[0]
 short_name = model_info[1]
 n_layers = model_info[2]
 model_base = model_info[3]
+
+if args.donor_model_idx:
+        donor_model_info = all_models[args.donor_model_idx]
+        donor_model_name = donor_model_info[0]
+        donor_short_name = donor_model_info[1]
+        donor_n_layers = donor_model_info[2]
+        donor_model_base = donor_model_info[3]
