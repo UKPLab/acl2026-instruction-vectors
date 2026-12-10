@@ -2,6 +2,8 @@ import os
 import sys
 import src.config as config
 from collections import defaultdict
+
+from src.path_analysis.attn_tracer import get_gptneox_vproj
 from src.data.load_datasets import load_task, InferenceDataset
 
 # Required by nnsight
@@ -179,42 +181,55 @@ def main(subtask):
 
 
 @torch.inference_mode()
-def apply_OV_heads(layer_idx: int, mask_kh: torch.Tensor, layers, hid_size) -> torch.Tensor:
+def apply_OV_heads(layer_idx: int, mask_kh: torch.Tensor, layers, hid_size, short_name) -> torch.Tensor:
 
     layer = layers[layer_idx]
-    attn  = layer.self_attn
 
-    head_dim  = attn.head_dim   #  128
-    num_heads = attn.config.num_attention_heads  # 16
+    if "olmo" in short_name:
+        attn  = layer.self_attn
+        head_dim  = attn.head_dim   #  i.e. 128
+    elif "pythia" in short_name:
+        attn = layer.attention
+        head_dim = attn.head_size
+
+    num_heads = attn.config.num_attention_heads  # i.e. 16
     num_kv    = getattr(attn.config, "num_key_value_heads", num_heads)
 
-    vW = attn.v_proj.weight.detach()                 # (H,Hn*D)  (2048, 16*128)
-    oW = attn.o_proj.weight.detach()                 # (H, Hn*D)   (config.num_attention_heads * self.head_dim, config.hidden_size)
+    if "pythia" in short_name:
+        vW = get_gptneox_vproj(layer, num_heads) 
+        oW = layer.attention.dense.weight.detach()
+    else:
+        vW = attn.v_proj.weight.detach()                 # (H,Hn*D)  (2048, 16*128)
+        oW = attn.o_proj.weight.detach()                 # (H, Hn*D)   (config.num_attention_heads * self.head_dim, config.hidden_size)
 
     # Expand vW to get a 3D matrix as needed
-    if True:#"olmo" in config.short_name:
-        vW_3d = vW.view(num_heads, head_dim, hid_size)   # (16, 128, 2048)
-        oW_3d = oW.view(num_heads, head_dim, hid_size)
+    #if True:#"olmo" in config.short_name:
+    vW_3d = vW.view(num_heads, head_dim, hid_size)   # (16, 128, 2048)
+    oW_3d = oW.view(num_heads, head_dim, hid_size)
 
     V_heads = vW_3d #vW.view(num_heads, head_dim, lm.model.config.hidden_size)               # (Hn, D, H)
     O_heads = oW.view(hid_size, num_heads, head_dim).permute(1, 0, 2).contiguous()  # (Hn, H, D)
 
-    ov_transformation = torch.einsum("nhd,ndj->nhj", O_heads.to(device="cuda"),V_heads.to(device="cuda"))  # V_heads * O_heads
-    full_OV_transform = torch.einsum('N, N H J -> H J', mask_kh.float().to(device="cuda"), ov_transformation.to(device="cuda"))
+    ov_transformation = torch.einsum("nhd,ndj->nhj", O_heads.to(device=DEVICE),V_heads.to(device=DEVICE))  # V_heads * O_heads
+    full_OV_transform = torch.einsum('N, N H J -> H J', mask_kh.float().to(device=DEVICE), ov_transformation.to(device=DEVICE))
 
     return full_OV_transform.to(device="cpu")  # shape V_heads * O_heads
 
 # Linearization of MLP
-def apply_mlp_token(layer_idx, tok_idx, mlp_a, layers) -> torch.Tensor:
+def apply_mlp_token(layer_idx, tok_idx, mlp_a, layers, short_name) -> torch.Tensor:
     layer  = layers[layer_idx]
-    up_W   = layer.mlp.up_proj.weight.detach()
-    down_W = layer.mlp.down_proj.weight.detach()
 
+    if "pythia" in short_name:
+        up_W = layer.mlp.dense_h_to_4h.weight.detach()
+        down_W = layer.mlp.dense_4h_to_h.weight.detach()
+    else:
+        up_W   = layer.mlp.up_proj.weight.detach()
+        down_W = layer.mlp.down_proj.weight.detach()
 
     # Shape of keys: mlp_transformations[(layer_idx, token_idx)]
     mlp_this_layer_token = mlp_a[(layer_idx, tok_idx)]
-    temp = torch.einsum('... f, d f -> ... d f', mlp_this_layer_token.to(device="cuda"), down_W.to(device="cuda"))
-    mlp_transformation = torch.einsum('... d f, f c -> ... d c', temp, up_W.to(device="cuda"))
+    temp = torch.einsum('... f, d f -> ... d f', mlp_this_layer_token.to(device=DEVICE), down_W.to(device=DEVICE))
+    mlp_transformation = torch.einsum('... d f, f c -> ... d c', temp, up_W.to(device=DEVICE))
 
     # NOTE: This assumes we're always doing one sample at a time, and that batch_dim (dim 0) is always 1
     return mlp_transformation[0, :, :].to(device="cpu")
@@ -228,33 +243,43 @@ def apply_edge_vec(layer_idx: int,
                    mlp_transformations,
                    s_attn_all,
                    s_ff_all,
+                   short_name,
                    ) -> torch.Tensor:
     mask_kh, include_skip = heads_info
 
     # Attention
-    ov_transformation = apply_OV_heads(layer_idx, mask_kh, layers, hidden_size)
+    ov_transformation = apply_OV_heads(layer_idx, mask_kh, layers, hidden_size, short_name)
     identity = torch.eye(hidden_size, hidden_size) # shape: (D, D)
     diag_s_attn_lyr_tok = torch.diag(s_attn_all[layer_idx][target_token])
     normalization_ov = diag_s_attn_lyr_tok 
 
     if "llama" not in config.short_name:
-        component_1 = torch.mm(normalization_ov.to(device="cuda"), ov_transformation.to(device="cuda")) + identity.to(device="cuda") # diagonal matrix
+        component_1 = torch.mm(normalization_ov.to(device=DEVICE), ov_transformation.to(device=DEVICE)) + identity.to(device=DEVICE) # diagonal matrix
     else:
         component_1 = torch.mm(normalization_ov, (ov_transformation + identity)) #normalization(ov_transformation + identity)   # diagonal matrix
 
-    matrix = torch.mm(component_1, matrix.to(device="cuda")).to(device="cpu")
+    matrix = torch.mm(component_1, matrix.to(device=DEVICE)).to(device="cpu")
 
     # MLP
     mlp_transformation = mlp_transformations[(layer_idx, target_token)]
-    diag_s_ff_lyr_tok = torch.diag(s_ff_all[layer_idx][target_token])
-    normalization_mlp = diag_s_ff_lyr_tok
 
-    if "llama" not in config.short_name:
-        component_1_mlp = torch.mm(normalization_mlp.to(device="cuda"), mlp_transformation.to(device="cuda")) + identity.to(device="cuda")  #(normalization * mlp_transformation) + identity
+    if layer_idx in s_ff_all:
+        # The model has post-feedforward layernorm
+        diag_s_ff_lyr_tok = torch.diag(s_ff_all[layer_idx][target_token])
+        normalization_mlp = diag_s_ff_lyr_tok
+
+        if "llama" not in config.short_name:
+            # (normalization * mlp_transformation) + identity
+            component_1_mlp = torch.mm(normalization_mlp.to(device=DEVICE), mlp_transformation.to(device=DEVICE)) + identity.to(device=DEVICE)
+        else:
+            # normalization * (mlp_transformation + identity)
+            component_1_mlp = torch.mm(normalization_mlp, (mlp_transformation + identity))
     else:
-        component_1_mlp = torch.mm(normalization_mlp, (mlp_transformation + identity))  #normalization * (mlp_transformation + identity)
+        # The model does not have post-feedforward layernorm
+        # TODO: Do we still need to add the identity in this case?
+        component_1_mlp = mlp_transformation
 
-    matrix = torch.mm(component_1_mlp, matrix.to(device="cuda")).to(device="cpu")
+    matrix = torch.mm(component_1_mlp, matrix.to(device=DEVICE)).to(device="cpu")
 
     return matrix
 
