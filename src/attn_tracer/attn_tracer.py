@@ -1,38 +1,44 @@
+import gc
+from collections import defaultdict
+
 import torch
 import torch.nn.functional as F
-from collections import defaultdict
-import gc
 from tqdm import tqdm
 
-def get_attn_paths(model, prompt, prompt_tokens, start_pos, end_pos=-1, k=1):
+
+def get_attn_paths(model, prompt, prompt_tokens, k, start_pos, end_pos=-1):
     seq_len = len(prompt_tokens)
     if end_pos == -1:
         end_pos = seq_len
-    num_layers = model.model.config.num_hidden_layers
 
-    print("END POS:", end_pos)
+    if hasattr(model, "gpt_neox"):
+        model_arch = model.gpt_neox
+    else:
+        model_arch = model.model
+
+    num_layers = model_arch.config.num_hidden_layers
 
     # Forward pass with attention tracking
     with model.trace(prompt, output_attentions=True, return_dict=True) as tr:
         attentions = model.output.attentions.save()
 
-    # Extract attention argmax patterns
-    # topk here
-    max_jump = [attn[0].topk(k=k, dim=2).indices.cpu() for attn in attentions]
+    # Extract top-k attention patterns
+    max_jump = [attn[0].topk(k=k, dim=2).cpu() for attn in attentions]
+
     # Build attention graph
     merged_graph = defaultdict(list)
     _tmp = defaultdict(lambda: defaultdict(set))
+
     for L in range(num_layers):
-        Hh, T, K = max_jump[L].shape  
+        Hh, T = max_jump[L].shape
         for h in range(Hh):
             for q in range(T):
-                for k_idx in range(K):
-                    src_tok = int(max_jump[L][h, q, k_idx].item())
-                    _tmp[(L - 1, src_tok)][q].add(h) 
+                src_tok = int(max_jump[L][h, q].item())
+                _tmp[(L - 1, src_tok)][q].add(h)
 
     # Create edge list for each (layer, token) pair
     for source_layer in range(-1, num_layers - 1):
-        Hn = model.model.config.num_attention_heads
+        Hn = model_arch.config.num_attention_heads
         for src_tok in range(seq_len):
             targets = _tmp.get((source_layer, src_tok), {})
             edge_list = []
@@ -83,14 +89,38 @@ def get_attn_paths(model, prompt, prompt_tokens, start_pos, end_pos=-1, k=1):
     all_paths = {}
     for s in range(start_pos, end_pos):
         all_paths[s] = enumerate_paths_from(s)
+    print("ALL PATHS KEYS:", all_paths.keys())
     return all_paths
 
+def get_gptneox_vproj(layer, num_heads):
+    # GPT-Neox combines q,k,v computations into one matrix; need to extract the v
+    # GPT-NeoX fuses q,k,v into one matrix, with rows grouped per head as
+    # [q_head | k_head | v_head] - i.e. (num_heads, 3 * head_size, hidden).
+    # V is the last head_size rows of each group; note this is NOT chunk(3, dim=0)[2].
+    layer_qkv_per_head = layer.attention.query_key_value.weight.detach().clone().cuda()
+    hidden = layer.attention.query_key_value.in_features
+    head_size = hidden // num_heads
+
+    v_per_head = layer_qkv_per_head.view(num_heads, 3 * head_size, hidden)[:, 2 * head_size:, :]
+    # Flatten back to (hidden, hidden) so o_proj @ v_proj == sum over heads of O_h @ V_h,
+    # matching what the llama/olmo branch passes downstream.
+    return v_per_head.reshape(hidden, hidden)
 
 def get_model_for_paths(model, prompt, paths, start_pos=None):
-    config = model.model.config
+
+    if hasattr(model, "gpt_neox"):
+        model_arch = model.gpt_neox
+    else:
+        model_arch = model.model
+
+    print("MODEL:", model)
+
+    config = model_arch.config
     num_layers = config.num_hidden_layers
     hidden_size = config.hidden_size
     model_type = config.model_type
+
+    #enc = model.tokenizer(prompt, return_tensors="pt")
 
     if start_pos is None:
         start_pos = min(paths.keys()) if paths else 0
@@ -111,32 +141,57 @@ def get_model_for_paths(model, prompt, paths, start_pos=None):
     mlp_inputs = []
 
     # Get embeddings and final layer norm input
+    if hasattr(model, "gpt_neox"):
+        model_arch = model.gpt_neox
+    elif hasattr(model, "model"):
+        model_arch = model.model
+    else:
+        model_arch =  model
+
     with model.trace(prompt) as tr:
-        X_embed = model.model.embed_tokens.output[0].save()
-        final_norm_input = model.model.norm.input[0].save()
-        true_logits = model.lm_head.output[0].save()
+
+        if model_type == "gpt_neox":
+            X_embed = model_arch.embed_in.output[0].save()
+            final_norm_input = model_arch.final_layer_norm.output[0].save()
+            true_logits = model.embed_out.output[0].save()
+
+        elif model_type in ["olmo", "llama"]:
+            X_embed = model_arch.embed_tokens.output[0].save()
+            final_norm_input = model_arch.norm.input[0].save()
+            true_logits = model.lm_head.output[0].save()
+
+        elif model_type == "qwen":
+            # TODO
+            X_embed = model_arch.embed_tokens.output[0].save()
 
         for L in range(num_layers):
             layer_accessed = any(l == L for l, _ in accessed_positions)
             if not layer_accessed:
                 continue
 
-            # Llama uses pre-norm (input_layernorm), OLMo uses post-norm only
-            if hasattr(model.model.layers[L], 'input_layernorm'):
-                in_norm_inputs.append((L, model.model.layers[L].input_layernorm.input[0].save()))
+            # Llama and Pythia use pre-norm (input_layernorm), OLMo uses post-norm only
+            if hasattr(model_arch.layers[L], 'input_layernorm'):
+                in_norm_inputs.append((L, model_arch.layers[L].input_layernorm.input[0].save()))
 
             # Both have post_attention_layernorm
-            pa_norm_inputs.append((L, model.model.layers[L].post_attention_layernorm.input[0].save()))
+            if hasattr(model_arch.layers[L], 'post_attention_layernorm'):
+                pa_norm_inputs.append((L, model_arch.layers[L].post_attention_layernorm.input[0].save()))
 
             # OLMo has post_feedforward_layernorm
-            if hasattr(model.model.layers[L], 'post_feedforward_layernorm'):
-                ff_norm_inputs.append((L, model.model.layers[L].post_feedforward_layernorm.input[0].save()))
+            if hasattr(model_arch.layers[L], 'post_feedforward_layernorm'):
+                ff_norm_inputs.append((L, model_arch.layers[L].post_feedforward_layernorm.input[0].save()))
 
-            # For both OLMo and Llama, save gate_proj output for activation computation
-            mlp_gate_outputs.append((L, model.model.layers[L].mlp.gate_proj.output.save()))
+            
+            if model_type in ["llama", "olmo"]:
+                # For both OLMo and Llama, save gate_proj output for activation computation
+                mlp_gate_outputs.append((L, model.model.layers[L].mlp.gate_proj.output.save()))
+            elif model_type in ["gpt_neox"]:
+                # GPT-Neox also has an activation but it doesn't get fed a gate output
+                # Instead fill the list with dense_h_to_48's output which is equivalent to the gated architecture
+                mlp_gate_outputs.append((L, model.gpt_neox.layers[L].mlp.dense_h_to_4h.output.save()))
 
-            # For OLMo, also save MLP input if needed
-            if model_type != "llama":
+            # For OLMo, also save MLP input in case needed
+            if model_type == "olmo":
                 mlp_inputs.append((L, model.model.layers[L].mlp.input[0].save()))
 
     # Kill the trace object immediately after exiting context
@@ -161,32 +216,43 @@ def get_model_for_paths(model, prompt, paths, start_pos=None):
     accessed_layers = set(layer_idx for layer_idx, _ in accessed_positions)
 
     for layer_idx in accessed_layers:
-        layer = model.model.layers[layer_idx]
+        layer = model_arch.layers[layer_idx]
 
         # MLP weights needed for folding
         mlp_weights[layer_idx] = {
-            'up_proj': layer.mlp.up_proj.weight.detach().clone().cuda(),
-            'down_proj': layer.mlp.down_proj.weight.detach().clone().cuda(),
-            'act_fn': layer.mlp.act_fn
+            'up_proj': (
+                layer.mlp.up_proj.weight.detach().clone().cuda() if model_type != "gpt_neox" else
+                layer.mlp.dense_h_to_4h.weight.detach().clone().cuda()
+            ),
+            'down_proj': (
+                layer.mlp.down_proj.weight.detach().clone().cuda() if model_type != "gpt_neox" else
+                layer.mlp.dense_4h_to_h.weight.detach().clone().cuda()
+            ),
+            'act_fn': layer.mlp.act_fn if model_type != "gpt_neox" else layer.mlp.act
         }
-        # Only need gate_proj for non-llama models
-        if model_type != "llama":
+        # Only need gate_proj for certain models
+        if model_type not in ["llama", "gpt_neox"]:
             mlp_weights[layer_idx]['gate_proj'] = layer.mlp.gate_proj.weight.detach().clone().cuda()
 
         # Attention projection weights
-        attention_weights[layer_idx] = {
-            'o_proj': layer.self_attn.o_proj.weight.detach().clone().cuda(),
-            'v_proj': layer.self_attn.v_proj.weight.detach().clone().cuda(),
-        }
-
+        if model_type == "gpt_neox":
+            attention_weights[layer_idx] = {
+                'o_proj': layer.attention.dense.weight.detach().clone().cuda(),  # o_proj is called 'dense' in gpt_neox
+                'v_proj': get_gptneox_vproj(layer, num_heads = model_arch.config.num_attention_heads) 
+            }
+        else:
+            attention_weights[layer_idx] = {
+                'o_proj': layer.self_attn.o_proj.weight.detach().clone().cuda(),
+                'v_proj': layer.self_attn.v_proj.weight.detach().clone().cuda(),
+            }
         # Layer norm weights
         layer_norm_weights[layer_idx] = {
             'post_attention': layer.post_attention_layernorm.weight.detach().clone().cuda()
         }
-        # Add input_layernorm if it exists (Llama has it, OLMo doesn't)
+        # Add input_layernorm if it exists (Llama, GPT-Neox)
         if hasattr(layer, 'input_layernorm'):
             layer_norm_weights[layer_idx]['input'] = layer.input_layernorm.weight.detach().clone().cuda()
-        # Add post_feedforward if it exists (OLMo has it, Llama doesn't)
+        # Add post_feedforward if it exists (OLMo2)
         if hasattr(layer, 'post_feedforward_layernorm'):
             layer_norm_weights[layer_idx]['post_feedforward'] = layer.post_feedforward_layernorm.weight.detach().clone().cuda()
 
@@ -226,13 +292,17 @@ def get_model_for_paths(model, prompt, paths, start_pos=None):
     del mlp_inputs  # Delete proxy list
 
     # Get final layer norm weight and LM head weight before deleting model
-    fn_weight = model.model.norm.weight.detach().clone().cuda() if hasattr(model.model, 'norm') else None
-    lm_head_w = model.lm_head.weight.detach().clone().cuda() if hasattr(model, 'lm_head') else None
+    if model_type == "gpt_neox":
+        fn_weight = model.gpt_neox.final_layer_norm.weight.detach().clone().cuda()
+        lm_head_w = model.embed_out.weight.detach().clone().cuda()
+    else:
+        fn_weight = model.model.norm.weight.detach().clone().cuda()
+        lm_head_w = model.lm_head.weight.detach().clone().cuda()
 
     # Delete entire model from GPU to save memory
     # First move the underlying model to CPU
     if hasattr(model, 'model'):
-        model.model = model.model.cpu()
+        model_arch = model_arch.cpu()
 
     # Delete the tokenizer if it exists
     if hasattr(model, 'tokenizer'):
@@ -245,10 +315,45 @@ def get_model_for_paths(model, prompt, paths, start_pos=None):
     gc.collect()
     torch.cuda.empty_cache()
 
-    def rms_norm_linearization(weight, x):
-        """RMS normalization linearization"""
-        scale = (x.pow(2).mean(dim=-1, keepdim=True) + 1e-6).rsqrt()
-        return scale * weight
+    class NormLinearization:
+        def __init__(self, model, weight, x):
+            self.model = model
+            self.weight = weight
+            self.x = x
+            self.output = self.linearize(
+                self.model,
+                self.weight,
+                self.x
+            )
+
+        def rms_norm_linearization(self, weight, x):
+            """RMS normalization linearization"""
+            scale = (x.pow(2).mean(dim=-1, keepdim=True) + 1e-6).rsqrt()
+            return scale * weight
+
+        def layer_norm_linearization(self, weight, x, eps=1e-05):
+            """LayerNorm linearization"""
+            # formula: ((x-E(x)) * (var(x) + eps).rsqrt() * (y + B))
+            layer_norm = torch.nn.LayerNorm(x.shape[-1], device="cuda")
+            scale = layer_norm(x)
+
+            # Alternative implementation: 
+            # https://machinelearningmastery.com/layernorm-and-rms-norm-in-transformer-models/
+            # Calculate mean and variance across the last dimension(s)
+            """mean = x.mean(dim=-1, keepdim=True)
+            var = x.var(dim=-1, keepdim=True, unbiased=False)
+            
+            # Normalize
+            scale = (x - mean) / torch.sqrt(var + self.eps)"""
+            
+            return scale * weight
+
+        def linearize(self, model, weight, x):
+            if model == "gpt_neox":
+                return self.layer_norm_linearization(weight, x)
+            else:
+                return self.rms_norm_linearization(weight, x)
+
 
     # Compute linearized normalizations for all layers
     s_in_all = {}
@@ -257,25 +362,32 @@ def get_model_for_paths(model, prompt, paths, start_pos=None):
 
     for layer_idx in accessed_layers:
         if layer_idx in in_norm_tensors and 'input' in layer_norm_weights[layer_idx]:
-            s_in_all[layer_idx] = rms_norm_linearization(
+            s_in_all[layer_idx] = NormLinearization(
+                model_type,
                 layer_norm_weights[layer_idx]['input'],
                 in_norm_tensors[layer_idx]
-            )
+            ).output
 
         if layer_idx in pa_norm_tensors and 'post_attention' in layer_norm_weights[layer_idx]:
-            s_attn_all[layer_idx] = rms_norm_linearization(
+            s_attn_all[layer_idx] = NormLinearization(
+                model_type,
                 layer_norm_weights[layer_idx]['post_attention'],
                 pa_norm_tensors[layer_idx]
-            )
+            ).output
 
         if layer_idx in ff_norm_tensors and 'post_feedforward' in layer_norm_weights[layer_idx]:
-            s_ff_all[layer_idx] = rms_norm_linearization(
+            s_ff_all[layer_idx] = NormLinearization(
+                model_type,
                 layer_norm_weights[layer_idx]['post_feedforward'],
                 ff_norm_tensors[layer_idx]
-            )
+            ).output
 
     # Final layer norm linearization
-    s_final_all = rms_norm_linearization(fn_weight, final_norm_tensor) if fn_weight is not None else None
+    s_final_all = NormLinearization(
+        model_type, 
+        fn_weight, 
+        final_norm_tensor
+    ).output if fn_weight is not None else None
 
     # Compute linearized MLP transformations - folded into single matrix
     mlp_transformations = {}
@@ -287,10 +399,14 @@ def get_model_for_paths(model, prompt, paths, start_pos=None):
         mlp = mlp_weights[layer_idx]
 
         # Both OLMo and Llama use gate_proj output for activation
+        # GPT-Neox doesn't but we stored the correct component to the same-named list (mlp_gate_tensors)
         if layer_idx in mlp_gate_tensors:
             mlp_act = mlp['act_fn'](mlp_gate_tensors[layer_idx])
+
+        # NOTE IB: Raise an error if no mlp_act is implemented for a model
+        # Rather than silently continuing and not saving any MLP transformations at all
         else:
-            continue
+            raise RuntimeError("MLP activation must exist, but was not implemented.")
 
         if mlp_act.dim() == 3:
             mlp_act = mlp_act.squeeze(0)
@@ -339,7 +455,8 @@ def get_model_for_paths(model, prompt, paths, start_pos=None):
     # They'll be moved back to GPU when actually used in compute_path_transformations
     for layer_idx in attention_weights:
         attention_weights[layer_idx]['o_proj'] = attention_weights[layer_idx]['o_proj'].cpu()
-        attention_weights[layer_idx]['v_proj'] = attention_weights[layer_idx]['v_proj'].cpu()
+        if "v_proj" in attention_weights[layer_idx]:
+            attention_weights[layer_idx]['v_proj'] = attention_weights[layer_idx]['v_proj'].cpu()
 
     # Keep only needed slices
     X_embed_needed = X_embed_tensor[:max(paths.keys())+1] if paths else X_embed_tensor[:1]
@@ -489,12 +606,13 @@ def _compute_path_transformations_generic(paths, model_data, model_base, batch_s
             if current_layer in attention_weights:
                 v_proj = attention_weights[current_layer]['v_proj']
                 o_proj = attention_weights[current_layer]['o_proj']
+
                 if not v_proj.is_cuda:
                     v_proj = v_proj.cuda()
                 if not o_proj.is_cuda:
                     o_proj = o_proj.cuda()
-                ov = torch.matmul(o_proj, v_proj)
 
+                ov = torch.matmul(o_proj, v_proj)
                 src_tgt_groups = {}
                 for idx, (src, tgt, _) in enumerate(batch_info):
                     key = (src, tgt)
@@ -506,6 +624,8 @@ def _compute_path_transformations_generic(paths, model_data, model_base, batch_s
                     group_data = batch_data[group_indices]
 
                     if model_type == "llama":
+                        # Llama has input layernorm and no post-attn layernorm
+                        # Build scaled_ov from ov and input layernorm
                         if current_layer in s_in_all and src in s_in_all[current_layer]:
                             s_in_vec = s_in_all[current_layer][src]
                             scaled_ov = ov * s_in_vec.unsqueeze(0)  # Broadcasting scales columns
@@ -519,7 +639,52 @@ def _compute_path_transformations_generic(paths, model_data, model_base, batch_s
                                 ov_component = torch.matmul(ov, group_data.T).T
                             else:  # matrix
                                 ov_component = torch.einsum('ij,bjk->bik', ov, group_data)
-                    else: 
+
+                    elif model_type == "gpt_neox":
+                        # GPT-Neox has both input layernorm and post-attn layernorm
+                        # Built scaled_ov from ov, input layernorm, and post-attn layernorm
+
+                        # Both s_in_all and s_attn_all exist
+                        if (current_layer in s_in_all and src in s_in_all[current_layer] and
+                            current_layer in s_attn_all and tgt in s_attn_all[current_layer]):
+                            s_in_vec = s_in_all[current_layer][src]
+                            s_attn_vec = s_attn_all[current_layer][tgt]
+                            scaled_ov = ov * s_in_vec.unsqueeze(0) * s_attn_vec.unsqueeze(0)  # Broadcasting scales columns
+
+                            if mode == 'vector':
+                                ov_component = torch.matmul(scaled_ov, group_data.T).T
+                            else:  # matrix
+                                ov_component = torch.einsum('ij,bjk->bik', scaled_ov, group_data)
+
+                        # Only s_in_all
+                        elif current_layer in s_in_all and src in s_in_all[current_layer]:
+                            s_in_vec = s_in_all[current_layer][src]
+                            scaled_ov = ov * s_in_vec.unsqueeze(0)
+
+                            if mode == 'vector':
+                                ov_component = torch.matmul(scaled_ov, group_data.T).T
+                            else:  # matrix
+                                ov_component = torch.einsum('ij,bjk->bik', scaled_ov, group_data)
+
+                        # Only s_attn_all
+                        elif current_layer in s_attn_all and tgt in s_attn_all[current_layer]:
+                            s_attn_vec = s_attn_all[current_layer][tgt]
+                            scaled_ov = ov * s_attn_vec.unsqueeze(0)
+                            
+                            if mode == 'vector':
+                                ov_component = torch.matmul(scaled_ov, group_data.T).T
+                            else:  # matrix
+                                ov_component = torch.einsum('ij,bjk->bik', scaled_ov, group_data)
+
+                        # Neither
+                        else:
+                            if mode == 'vector':
+                                ov_component = torch.matmul(ov, group_data.T).T
+                            else:  # matrix
+                                ov_component = torch.einsum('ij,bjk->bik', ov, group_data)
+                    else:
+                        # No input layernorm, yes post-attn layernorm
+                        # Build scaled_ov from ov and post-attn layernorm
                         if current_layer in s_attn_all and tgt in s_attn_all[current_layer]:
                             s_attn_vec = s_attn_all[current_layer][tgt]
                             scaled_ov = ov * s_attn_vec.unsqueeze(1)  
