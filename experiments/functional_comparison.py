@@ -304,7 +304,6 @@ elif config.args.comparison_axis == "model":
             task_samples = InferenceDataset(task_samples)
 
             for sample_idx in model_selected_samples:
-                print("SAMPLE IDX??????", sample_idx)
                 prompt, answer, _, _ = task_samples[sample_idx]
                 print(f"Prompt:'{prompt}'\nAnswer:'{answer}'")
                 
