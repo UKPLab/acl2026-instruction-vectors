@@ -13,7 +13,8 @@ class BigBenchTask:
     def __init__(self,
                  task_name,
                  tokenizer,
-                 sample_start=0,
+                 sample_start=None,
+                 sample_end=None,
                  num_samples=None,
                  context_prompt_idx=0,
                  cache_prompt_idx=None,
@@ -22,6 +23,7 @@ class BigBenchTask:
         self.task_name = task_name
         self.tokenizer = tokenizer
         self.sample_start = sample_start
+        self.sample_end = sample_end
         self.num_samples = num_samples
         self.context_prompt_idx = context_prompt_idx
         self.cache_prompt_idx = cache_prompt_idx
@@ -201,7 +203,15 @@ class BigBenchTask:
             d = d.map(self._preprocess_object_counting)
         elif self.task_name == "snarks":
             d = d.map(self._preprocess_snarks)
-        if self.num_samples is not None:
+
+        if self.sample_start is not None:
+            if self.sample_end is not None:
+                # Allow for specific sample range selection for parallelization
+                d = d.select(range(self.sample_start, self.sample_end))
+            elif self.sample_end == self.sample_start:
+                # Only do sample_start, as an alternate parallelization configuration
+                d = d.select(range(self.sample_start, self.sample_start + 1))
+        elif self.num_samples is not None:
             d = d.select(range(0, self.num_samples))
         return d
 
@@ -213,10 +223,14 @@ class CsvTask:
                  num_samples=None,
                  context_prompt_idx=0,
                  cache_prompt_idx=None,
+                 sample_start=None,
+                 sample_end=None,
                  ):
         self.base_query = base_query   # "animals" or "objects", etc. names of the csv files
         self.subtask = subtask     # "anim_color" or "can_fly"
         self.num_samples = num_samples
+        self.sample_start = sample_start
+        self.sample_end = sample_end
         self.context_prompt_idx = context_prompt_idx
         self.cache_prompt_idx = cache_prompt_idx
         self.instruction_prompt = self.get_instruction_prompt()
@@ -259,19 +273,14 @@ class CsvTask:
                 "Given two operands, simply print 'purple'.",
             "basic_ans":
                 "Given two operands, perform addition.",
-            "repeat_query":
-                "Repeat the word"
             }
         return instruction_prompts[self.subtask]
     
     def get_varied_instructions(self):
-        if self.subtask != "repeat_query":
-            data_dir = os.path.join(os.path.dirname(__file__), "local_tasks", "varied_instructions", f"{self.subtask}_rephrased.csv")
-            df = pd.read_csv(data_dir)
-            d = Dataset.from_pandas(df)
-            return d["instruction"]
-        else:
-            return ""
+        data_dir = os.path.join(os.path.dirname(__file__), "local_tasks", "varied_instructions", f"{self.subtask}_rephrased.csv")
+        df = pd.read_csv(data_dir)
+        d = Dataset.from_pandas(df)
+        return d["instruction"]
     
     def get_varied_label_space(self):
         varied_label_space = {
@@ -282,7 +291,6 @@ class CsvTask:
             "adj_comp": [],
             "adj_ant": [],
             "repeat_last": [],
-            "repeat_query": [],
             "adv_ans": [],
             "basic_ans": [],
             }
@@ -296,7 +304,6 @@ class CsvTask:
             "adjectives": "Adjective",
             "en_words": "Phrase",
             "math": "Operands",
-            "repeat_query": "",
         }
         subtask_to_options = {
             "anim_color": [
@@ -336,22 +343,17 @@ class CsvTask:
             "adj_comp": [],
             "adj_ant": [],
             "repeat_last": [],
-            "repeat_query": [],
             "basic_ans": [],
             "adv_ans": [],
         }
-
-        # Select the label from the appropriate subtask column in the CSV file
-        if self.subtask == "repeat_query":
-            sample["instr+target"] = f"{self.instruction_prompt} '{sample['query']}'. Answer:"
-            sample["prompt"] = sample["instr+target"]
-            sample["mod_label"] = sample["query"]  # the label is the query itself
+        if self.subtask == "repeat_last":
+            sample["query"] = sample["trans_instr"] + " " + sample['query']
+            sample["instr+target"] = f"{self.instruction_prompt} {query_to_field[self.base_query]}: {sample['query']}."
         else:
             sample["instr+target"] = f"{self.instruction_prompt} {query_to_field[self.base_query]}: {sample['query']}. Answer:"
-            sample["prompt"] = f"{query_to_field[self.base_query]}: {sample['query']}. Answer:"
-            sample["mod_label"] = sample[self.subtask]
-
         sample["mod_options"] = subtask_to_options[self.subtask]
+        sample["mod_label"] = sample[self.subtask]
+        sample["prompt"] = f"{query_to_field[self.base_query]}: {sample['query']}. Answer:"
         sample["instr"] = self.instruction_prompt
 
         # Cast numerical tasks to string
@@ -365,8 +367,16 @@ class CsvTask:
         df = pd.read_csv(data_dir)
         d = Dataset.from_pandas(df)
         d = d.map(self._format_with_instruction)
-        if self.num_samples is not None:
-            d = d.select(range(self.num_samples))
+
+        if self.sample_start is not None:
+            if self.sample_end is not None:
+                # Allow for specific sample range selection for parallelization
+                d = d.select(range(self.sample_start, self.sample_end))
+            elif self.sample_end == self.sample_start:
+                # Only do sample_start, as an alternate parallelization configuration
+                d = d.select(range(self.sample_start, self.sample_start + 1))
+        elif self.num_samples is not None:
+            d = d.select(range(0, self.num_samples))
         return d
 
 
@@ -385,12 +395,7 @@ class InferenceDataset(torch.utils.data.Dataset):
         return [self.inputs[index], self.targets[index], self.options[index], self.instr[index]]
     
 
-class TuluDataset:
-    def __init__(self):
-        pass
-
-
-def load_task(given_name=None, subtask=None, tokenizer=None):
+def load_task(given_name=None, subtask=None, tokenizer=None, sample_start=None, sample_end=None, custom_num_samples=None):
     if given_name is not None:
         task_name = given_name
     else:
@@ -409,8 +414,11 @@ def load_task(given_name=None, subtask=None, tokenizer=None):
         task = BigBenchTask(
             task_name,
             num_samples = config.args.num_samples,
+            sample_start=sample_start,
+            sample_end=sample_end,
             tokenizer=tokenizer,
-            cache_prompt_idx=config.args.cache_prompt_idx
+            cache_prompt_idx=config.args.cache_prompt_idx,
+            local=False,
         )
     elif task_name in [
         "animals",
@@ -423,7 +431,9 @@ def load_task(given_name=None, subtask=None, tokenizer=None):
         task = CsvTask(
             task_name,
             subtask,
-            num_samples = config.args.num_samples,
+            num_samples = None if custom_num_samples=="all" else config.args.num_samples,
+            sample_start=sample_start,
+            sample_end=sample_end,
             cache_prompt_idx=config.args.cache_prompt_idx
         )
     else:
