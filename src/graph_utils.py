@@ -5,6 +5,7 @@ Functions for creatiing various graphs used in our analyses.
 import math
 import matplotlib.pyplot as plt
 import matplotlib as mpl
+import matplotlib.patches as mpatches
 import numpy as np
 from sklearn.decomposition import PCA
 from sklearn.manifold import TSNE
@@ -16,8 +17,10 @@ def graph_inference_scores(scores_df, instr_df, save_path, model_groups):
     n_rows = len(model_groups)
 
     task_colors = [
-        "#45BC96", "#68EDB3", "#0055FF", "#9EFAFA",
-        "#2F00CA", "#968CFF", "#C72FB5", "#FDD0FF",
+        "#45BC96", "#68EDB3", "#4380FA", "#9EFAFA",
+        "#2F00CA", "#968CFF", "#C72FB5", "#E06EFF",
+        "#FDD0FF",
+        
     ]
     colors = {task: color for task, color in zip(tasks, task_colors)}
 
@@ -35,7 +38,7 @@ def graph_inference_scores(scores_df, instr_df, save_path, model_groups):
             offset = width * task_idx
             instr_vals = [float(instr_df.loc[task, m]) for m in chunk]
             basic_vals = [float(scores_df.loc[task, m]) for m in chunk]
-            ax.bar(x + offset, instr_vals, width, color="gainsboro", edgecolor="black", linewidth=0.3)
+            ax.bar(x + offset, instr_vals, width, color="gainsboro", edgecolor="black", linewidth=0.3, alpha=0.50)
             ax.bar(x + offset, basic_vals, width, label=task, color=colors[task], edgecolor="black", linewidth=0.3)
 
         shortened = [m.replace("instruct", "it") for m in chunk]
@@ -59,14 +62,14 @@ def make_mlp_heatmap(model_scores,
                      num_tasks,
                      task_names,
                      model_names,
-                     setting,
                      transpose_axis,
                      colormap='viridis',
+                     normalize=False,
                      ):
     def _make_value_matrix(model_scores):
         values_matrix = []
         for row_head in range(num_layers):
-            row = [model_scores[row_head, i] for i in range(num_layers)]
+            row = [model_scores.get((row_head, i), float('nan')) for i in range(num_layers)]
             values_matrix.append(row)
         return values_matrix
 
@@ -121,7 +124,7 @@ def make_mlp_heatmap(model_scores,
             img = axs[row_idx, col_idx].imshow(
                 values_matrices[row_idx, col_idx], 
                 cmap=cmap, 
-                #norm=norm,
+                norm=norm if normalize else None,
             )
             images.append(img)
             fig.colorbar(
@@ -130,7 +133,7 @@ def make_mlp_heatmap(model_scores,
                 location='right', 
                 fraction=0.046, 
                 pad=0.04, 
-                #norm=norm,
+                norm=norm if normalize else None,
             )
 
     # Plot the data on a 16x16 (or 32x32 for 7B) grid
@@ -140,6 +143,8 @@ def make_mlp_heatmap(model_scores,
             labels = [str(i) if i % 2 == 0 else "" for i in range(num_layers)]
         elif num_layers == 32:
             labels = [str(i) if i % 4 == 0 else "" for i in range(num_layers)]
+        else:
+            labels = [str(i) if i % 2 == 0 else "" for i in range(num_layers)]
         ax.set_xticklabels(labels=labels)
         ax.set_yticks(range(num_layers))
         ax.set_yticklabels(labels=labels)
@@ -636,6 +641,116 @@ def make_scatter(data_all_samples, save_path, title, reduction_method="pca"):
     return
 
 
+def pvalue_summary_table(
+    bootstrap_results,
+    task_pair,
+    num_heads,
+    num_layers,
+    title,
+    save_path,
+    token_positions=None,
+    alpha=0.05,
+):
+    """
+    Tabular companion to head_activity_ci_heatmap.
+
+    Two sub-tables stacked vertically, one per task. Rows = individual layers,
+    columns = individual heads. Each cell shows the var_pvalue for that (layer, head),
+    formatted with significance stars. Cell background encodes significance level:
+      dark green = p < 0.001, mid green = p < 0.01, pale green = p < alpha, grey = n.s.
+
+    Args:
+        bootstrap_results: {task: {layer: {head_key: {"var_pvalue": float|None, …}}}}
+                           or {token_pos: {task: …}} when token_positions is given.
+        task_pair:         list of task names (one row per task).
+        num_heads:         number of attention heads.
+        num_layers:        number of layers.
+        title:             figure suptitle.
+        save_path:         output file path.
+        token_positions:   optional {task: token_pos} for slicing bootstrap_results.
+        alpha:             significance threshold (default 0.05).
+    """
+    def _get_layer_data(task):
+        if task in bootstrap_results:
+            return bootstrap_results[task]
+        return bootstrap_results[token_positions[task]][task]
+
+    def _sig_color(p):
+        if p is None or np.isnan(p):
+            return (0.88, 0.88, 0.88, 1.0)
+        if p < 0.001:
+            return (0.30, 0.65, 0.45, 1.0)   # muted green
+        if p < 0.01:
+            return (0.55, 0.78, 0.60, 1.0)   # lighter green
+        if p < alpha:
+            return (0.80, 0.90, 0.78, 1.0)   # pale green
+        return (0.93, 0.93, 0.93, 1.0)
+
+    def _fmt(p):
+        if p is None or np.isnan(p):
+            return "—"
+        stars = "***" if p < 0.001 else "**" if p < 0.01 else "*" if p < alpha else ""
+        return f"{p:.2e}{stars}"
+
+    fig, axs = plt.subplots(
+        len(task_pair), 1,
+        figsize=(max(10, 0.7 * num_heads), max(4, 0.28 * num_layers + 1.5) * len(task_pair)),
+        squeeze=False,
+    )
+
+    for row_idx, task in enumerate(task_pair):
+        layer_data = _get_layer_data(task)
+        ax = axs[row_idx, 0]
+
+        pvals = np.full((num_layers, num_heads), np.nan)
+        for layer in range(num_layers):
+            for head_idx in range(num_heads):
+                v = layer_data[layer][f"head_{head_idx}"]["var_pvalue"]
+                if v is not None:
+                    pvals[layer, head_idx] = v
+
+        color_mat = np.array([
+            [_sig_color(None if np.isnan(pvals[layer, head_idx]) else pvals[layer, head_idx])
+             for head_idx in range(num_heads)]
+            for layer in range(num_layers)
+        ])
+
+        ax.imshow(color_mat, aspect="auto")
+
+        for layer in range(num_layers):
+            for head_idx in range(num_heads):
+                p = None if np.isnan(pvals[layer, head_idx]) else pvals[layer, head_idx]
+                bg = color_mat[layer, head_idx]
+                lum = 0.299 * bg[0] + 0.587 * bg[1] + 0.114 * bg[2]
+                ax.text(head_idx, layer, _fmt(p), ha="center", va="center",
+                        fontsize=6, color="white" if lum < 0.55 else "black")
+
+        tok_label = f" (token_pos={token_positions[task]})" if token_positions else ""
+        ax.set_title(
+            f"{task}{tok_label}  (*** p<.001, ** p<.01, * p<.05)",
+            fontsize=9,
+        )
+        ax.set_yticks(range(num_layers), labels=range(num_layers))
+        ax.set_xticks(range(num_heads), labels=range(num_heads))
+        ax.set_xlabel("Head")
+        ax.set_ylabel("Layer")
+
+    legend_patches = [
+        mpatches.Patch(color=(0.30, 0.65, 0.45), label="p < 0.001  (***)"),
+        mpatches.Patch(color=(0.55, 0.78, 0.60), label="p < 0.01   (**)"),
+        mpatches.Patch(color=(0.80, 0.90, 0.78), label=f"p < {alpha}   (*)"),
+        mpatches.Patch(color=(0.93, 0.93, 0.93), label="n.s."),
+    ]
+    fig.legend(handles=legend_patches, loc="lower center", ncols=4,
+               bbox_to_anchor=(0.5, 0.0), fontsize=9, frameon=True)
+
+    #fig.suptitle(title, fontsize=11)
+    fig.tight_layout(rect=[0, 0.07, 1, 0.97])
+    plt.savefig(save_path, dpi=200, bbox_inches="tight")
+    print("Fig saved to:", save_path)
+    return
+
+
 def head_k_correlation_plot(
     comparisons,
     task_pair,
@@ -668,7 +783,10 @@ def head_k_correlation_plot(
     """
     task_colors = ["#C72FB5", "#2F00CA", "#45BC96", "#E2CE5B"]
     n_tasks = len(task_pair)
-    bar_width = 0.8 / n_tasks
+    try:
+        bar_width = 0.8 / n_tasks
+    except ZeroDivisionError:
+        bar_width = 0.4
 
     fig = plt.figure(figsize=(max(12, 5 * n_tasks), 18))
     gs = fig.add_gridspec(
@@ -740,4 +858,158 @@ def head_k_correlation_plot(
     fig.suptitle(title, y=1.01, fontsize=13)
     plt.savefig(save_path, dpi=200, bbox_inches="tight")
     print("Fig saved to:", save_path)
+    return
+
+
+def graph_custom_tuple_scores(
+    scores,
+    save_path,
+    task_names,
+    model_names,
+):
+
+    def _tuple_label(key):
+        # Compact label, e.g. (3, 7, 12) -> "3,7,12"
+        if isinstance(key, (tuple, list)):
+            return ",".join(str(k) for k in key)
+        return str(key)
+
+    # Size the figure based on the number of bars and the longest label, so
+    # that long tuple combinations get enough room instead of overlapping.
+    n_rows, n_cols = len(task_names), len(model_names)
+    max_bars = max(
+        (len(scores[c][r]) for r in range(n_rows) for c in range(n_cols)),
+        default=1,
+    )
+    max_label_len = max(
+        (len(_tuple_label(k)) for r in range(n_rows) for c in range(n_cols)
+         for k in scores[c][r]),
+        default=1,
+    )
+    subplot_width = max(4.0, 0.3 * max_bars)
+    # Vertical labels: extra height proportional to the longest label
+    subplot_height = 2.0 + 0.08 * max_label_len
+
+    # Scores shape: (model, task_tuple_scores)
+    fig, axs = plt.subplots(
+        len(task_names), 
+        len(model_names),
+        sharey=True,
+        squeeze=False,
+        figsize=(subplot_width * n_cols, subplot_height * n_rows),
+        #layout="constrained",
+        )
+
+    for row_idx in range(len(task_names)):
+        for col_idx in range(len(model_names)):
+            model_name = model_names[col_idx]
+            task_name = task_names[row_idx]
+
+            # Name the rows after the tasks, columns after the models
+            axs[row_idx][0].set_ylabel(task_name)
+            axs[0][col_idx].set_title(model_name)
+
+            # Negative scores red, positive scores blue
+            # TODO: make it pick from a colormap depending on the bar height
+            tuple_scores = scores[col_idx][row_idx]
+            cmap = mpl.colormaps['viridis']
+            neg_colors = cmap.resampled(5) #np.linspace(0, 0.5, num=10)
+            pos_colors = cmap.resampled(10)#np.linspace(0.5, 1.0, num=10)
+            print(pos_colors)
+            colors = ["#FFA7A7" if score < 0 else "#E0FEC3" for score in tuple_scores.values()]
+            #colors = [neg_colors(score) if score < 0 else pos_colors(score) for score in tuple_scores.values()]
+            #print(tuple_scores.values())
+
+            ax = axs[row_idx][col_idx]
+            ax.axhline(y=0, color="black", linestyle="solid", linewidth=0.4)
+            ax.yaxis.grid(True, linestyle="--", which="major", color="grey", alpha=0.25)
+
+            n = max(len(tuple_scores), 1)
+            ax.tick_params("x", rotation=45, labelsize=7)
+            ax.bar(
+                # Tuple keys must be converted to string labels; otherwise
+                # matplotlib treats each tuple as multiple x positions.
+                [str(k) for k in tuple_scores],
+                [float(v) for v in tuple_scores.values()],
+                # Bat width is in data units; each axis spans n units, so scaling
+                # by n / max_bars gives every bar the same physical width as
+                # the bars in the most crowded subplot.
+                width=0.8 * n / max_bars,
+                color=colors,
+                edgecolor="black", 
+                linewidth=0.3,
+            )
+            # Pin the x-range to exactly n slots (no autoscale margins), so the
+            # data-unit -> physical-width mapping is identical across subplots.
+            ax.set_xlim(-0.5, n - 0.5)
+
+    # SFT -> Base Patch vs. Instruction
+    # 
+    fig.suptitle("Target Token Rank Change: SFT -> Base Patch vs. Query-Only")
+    fig.tight_layout(rect=[0, 0, 1, 0.97]) # [left, bottom, right, top] in figure fractions
+    print(save_path)
+    plt.savefig(save_path, dpi=200)
+
+    return
+
+
+
+
+def graph_custom_tuple_scores1(
+    scores,
+    save_path,
+    task_names,
+    model_names,
+):
+    print("SCOREs:", scores, len(scores))
+
+    def _tuple_label(key):
+        # Compact label, e.g. (3, 7, 12) -> "3,7,12"
+        if isinstance(key, (tuple, list)):
+            return ",".join(str(k) for k in key)
+        return str(key)
+
+    # Size the figure based on the number of bars and the longest label, so
+    # that long tuple combinations get enough room instead of overlapping.
+    n_rows, n_cols = len(task_names), len(model_names)
+    max_bars = max(
+        (len(scores[c][r]) for r in range(n_rows) for c in range(n_cols)),
+        default=1,
+    )
+    max_label_len = max(
+        (len(_tuple_label(k)) for r in range(n_rows) for c in range(n_cols)
+         for k in scores[c][r]),
+        default=1,
+    )
+    subplot_width = max(4.0, 0.3 * max_bars)
+    # Vertical labels: extra height proportional to the longest label
+    subplot_height = 3.0 + 0.08 * max_label_len
+
+    # Scores shape: (model, task_tuple_scores)
+    fig, axs = plt.subplots(
+        n_rows,
+        n_cols,
+        sharey=True,
+        squeeze=False,
+        figsize=(subplot_width * n_cols, subplot_height * n_rows),
+    )
+
+    for row_idx in range(n_rows):
+        for col_idx in range(n_cols):
+            ax = axs[row_idx][col_idx]
+            model_name = model_names[col_idx]
+            task_name = task_names[row_idx]
+            ax.set_title(f"{model_name}-{task_name}")
+            tuple_scores = scores[col_idx][row_idx]
+            # Tuple keys must be converted to string labels; otherwise
+            # matplotlib treats each tuple as multiple x positions.
+            labels = [_tuple_label(k) for k in tuple_scores]
+            x = np.arange(len(labels))
+            ax.bar(x, [float(v) for v in tuple_scores.values()])
+            ax.set_xticks(x)
+            ax.set_xticklabels(labels, rotation=90, fontsize=7)
+            ax.set_xlim(-0.6, len(labels) - 0.4)
+
+    fig.tight_layout()
+    plt.savefig(save_path, dpi=200)
     return
