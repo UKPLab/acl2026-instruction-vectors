@@ -137,6 +137,8 @@ dmypy.json
 # Project files
 sketch*
 arxiv2026_instruction_vectors/sketch*
+train_logs.csv
+
 
 # Misc
 **.DS_Store
@@ -145,7 +147,7 @@ arxiv2026_instruction_vectors/sketch*
 .vscode
 
 # Large files
-experiments/output/patching_scores/*
-experiments/output/path_analysis/*
-experiments/output/graphs
-experiments/output/score_sheets/*
+experiments/output/*
+**saved_models**
+**/local_tasks
+scripts
