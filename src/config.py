@@ -46,10 +46,10 @@ all_models = [# repo name, outfile name, num_layers
         ["EleutherAI/pythia-6.9b", "pythia-6.9b", 32, "pythia"], # 33
 
         # SFT models
-        [f"{SCRATCH_ROOT}/experiments/saved_models/20260831_123840", "pythia-70m-sft", 6, "pythia"], # 35
-        [f"{SCRATCH_ROOT}/experiments/saved_models/20260831_120534", "pythia-160m-sft", 12, "pythia"], # 36
-        [f"{SCRATCH_ROOT}/experiments/saved_models/20260831_142852", "pythia-410m-sft", 24, "pythia"], # 37
-        [f"{SCRATCH_ROOT}experiments/saved_models/20261107_103601", "pythia-1b-sft", 16, "pythia"], # 38
+        [f"{SCRATCH_ROOT}/experiments/saved_models/20260831_123840", "pythia-70m-sft", 6, "pythia"], # 34
+        [f"{SCRATCH_ROOT}/experiments/saved_models/20260831_120534", "pythia-160m-sft", 12, "pythia"], # 35
+        [f"{SCRATCH_ROOT}/experiments/saved_models/20260831_142852", "pythia-410m-sft", 24, "pythia"], # 36
+        [f"{SCRATCH_ROOT}experiments/saved_models/20261107_103601", "pythia-1b-sft", 16, "pythia"], # 37
         ]
 
 model_info = all_models[args.model_idx]
