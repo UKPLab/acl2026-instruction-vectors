@@ -10,17 +10,20 @@ CUDA_LAUNCH_BLOCKING=1 "$VENV_PYTHON" "$BASE_PATH/functional_comparison.py" --mo
 """
 
 
+import gc
+import os
+import sys
 from collections import defaultdict
 from timeit import default_timer as timer
-import gc
-from src import PROJECT_ROOT, SCRATCH_ROOT, config
-from src.graph_utils import make_scatter
-from src.data.load_datasets import load_task, InferenceDataset
+
 import numpy as np
-import os
 import pandas as pd
-import sys
 import torch
+from tqdm import tqdm
+
+from src import PROJECT_ROOT, SCRATCH_ROOT, config
+from src.data.load_datasets import InferenceDataset, load_task
+from src.graph_utils import make_scatter
 from src.path_analysis.path_similarity import get_similarity_between_paths
 
 # Required by nnsight
@@ -31,7 +34,13 @@ os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 torch.use_deterministic_algorithms(True)
 torch.set_grad_enabled(False)
 
-from src.path_analysis.attn_tracer import get_attn_paths, get_model_for_paths, compute_path_transformation_vector, compute_path_transformation_matrix
+from src.device import empty_cache
+from src.path_analysis.attn_tracer import (
+    compute_path_transformation_matrix,
+    compute_path_transformation_vector,
+    get_attn_paths,
+    get_model_for_paths,
+)
 from src.utils import setup_model
 
 start_time = timer()
@@ -61,6 +70,21 @@ subtask_to_idx = {
     "can_fly": 1
 }
 
+to_file = defaultdict(list)
+to_file = {
+    "models": [config.args.comparison_models if config.args.comparison_models else config.short_name],
+    "subtask": [config.args.subtask if config.args.subtask else None],
+    "src_token_model1": [paths_src_token_t1],
+    "src_token_model2": [paths_src_token_t2],
+    "start_layer_m1": [start_layer_m1],
+    "end_layer_m1": [end_layer_m1],
+    "start_layer_m2": [start_layer_m2],
+    "end_layer_m2": [end_layer_m2],
+    "num_samples": [n_samples],
+    "top_k_paths": ["all" if config.args.top_paths_k is None else config.args.top_paths_k],
+    "subspace_method": [config.args.subspace_method],
+    }
+
 
 if config.args.comparison_axis == "task":
     # Compare one model across two tasks
@@ -78,19 +102,6 @@ if config.args.comparison_axis == "task":
         header = False
     else:
         header = True
-
-    to_file = defaultdict(list)
-    to_file = {
-        "model": [config.short_name],
-        "src_token_t1": [paths_src_token_t1],
-        "src_token_t2": [paths_src_token_t2],
-        "start_layer_m1": [start_layer_m1],
-        "end_layer_m1": [end_layer_m1],
-        "start_layer_m2": [start_layer_m2],
-        "end_layer_m2": [end_layer_m2],
-        "num_samples": [n_samples],
-        }
-
 
     # Gather saved path data for contrastive tasks from n individual samples
     # Be flexible with which samples exist in the folders; what matters is n_samples, not the specific samples
@@ -132,24 +143,12 @@ elif config.args.comparison_axis == "model":
     else:
         header = True
 
-    to_file = defaultdict(list)
-    to_file = {
-        "models": [config.args.comparison_models],
-        "subtask": [config.args.subtask if config.args.subtask else None],
-        "src_token_model1": [paths_src_token_t1],
-        "src_token_model2": [paths_src_token_t2],
-        "start_layer_m1": [start_layer_m1],
-        "end_layer_m1": [end_layer_m1],
-        "start_layer_m2": [start_layer_m2],
-        "end_layer_m2": [end_layer_m2],
-        "num_samples": [n_samples],
-        }
 
     # Gather saved path data for contrastive models from n individual samples
     selected_samples_per_model = {}
 
     sample_selection_indices = np.random.choice(
-        list(range(100)), # TODO: 100 is how many samples we did the path analysis for, but this can vary
+        list(range(config.args.num_samples)), # TODO: 100 is how many samples we did the path analysis for, but this can vary
         n_samples, 
         replace=False,
     )
@@ -182,8 +181,68 @@ elif config.args.comparison_axis == "model":
         res_avg = defaultdict(list)
 
 comparison_pair = []
-    
+
+def new_per_sample_data():
+    # Each field holds one entry per sample, so entry i of item A is paired with entry i of item B
+    return {
+        'paths': [],
+        'hidden_size': [],
+        'mlp_transformations': [],
+        's_attn_all': [],
+        's_ff_all': [],
+    }
+
+def append_sample_data(per_sample_data, paths, model_data):
+    per_sample_data["paths"].append(paths)
+    per_sample_data["hidden_size"].append(model_data['hidden_size'])
+    per_sample_data["mlp_transformations"].append(model_data['mlp_transformations'])
+    per_sample_data["s_attn_all"].append(model_data['s_attn_all'])
+    per_sample_data["s_ff_all"].append(model_data.get('s_ff_all', {}))
+
+def compile_topk_paths_from_token_files_old(subtask_dir, k=None, token_idx=None):
+    """
+    Combine the top_k-ranking paths from individual DataFrame files saved as .pt in a single directory
+    Returns: a DataFrame containing the top-k paths across all tokens in the directory, or for a specific token_idx
+    """
+    path_files = [f for f in os.listdir(subtask_dir) if ".pt" in f]
+    if token_idx:
+        # Prepend subtask_dir after filtering to prevent overmatching of token_idx to a part of subtask_dir
+        path_files = [f"{subtask_dir}/{filename}" for filename in path_files if f"{token_idx}" in filename]
+
+    all_top_paths = pd.DataFrame()
+
+    for file in path_files:
+        token_paths: pd.DataFrame = torch.load(file, weights_only=False)
+        ranks = token_paths["rank_of_target"]
+        top_k_paths = ranks.sort_values()[0:k]
+        print(ranks)
+        print(top_k_paths)
+        top_k_paths = token_paths.iloc[top_k_paths.index]
+        all_top_paths = pd.concat([all_top_paths, top_k_paths], ignore_index=True)
+
+    print("ALL TOP PATHS:", all_top_paths)
+    return all_top_paths
+
+def compile_topk_paths_from_token_files(subtask_dir, k=None, token_idx=None):
+    """
+    Load the top-k ranking paths (lowest rank_of_target) from the per-token {token_idx}.pt files.
+    Returns: {src_token: [path, ...]}, with up to k paths per token
+    """
+    if token_idx is not None:
+        path_files = [f"{token_idx}.pt"]
+    else:
+        path_files = [f for f in os.listdir(subtask_dir) if f.endswith(".pt")]
+
+    top_paths = {}
+    for filename in path_files:
+        token_paths = torch.load(f"{subtask_dir}/{filename}", weights_only=False)
+        top_k = token_paths.sort_values("rank_of_target").head(len(token_paths) if k is None else k)
+        top_paths[int(filename.removesuffix(".pt"))] = top_k["path"].tolist()
+    return top_paths
+
 if config.args.comparison_axis == "task":
+    # One entry per subtask; each holds per-sample data
+    comparison_pair = [new_per_sample_data() for _ in subtasks]
     # Model is fixed, compare across tasks
     model_path = config.model_name
     print("Model:", model_path)
@@ -194,7 +253,7 @@ if config.args.comparison_axis == "task":
     else:
         layers = model.model.layers
 
-    for sample_idx in selected_samples:
+    for sample_idx in tqdm(selected_samples):
         for subtask_idx in range(len(subtasks)):
             subtask = subtasks[subtask_idx]
             print("Subtask:", subtask)
@@ -212,7 +271,7 @@ if config.args.comparison_axis == "task":
             task_samples = InferenceDataset(task_samples)
             sample_idx = config.args.tracing_sample_idx
             prompt, answer, _, _ = task_samples[sample_idx]
-            print(f"Prompt:'{prompt}'\nAnswer:'{answer}'")
+            #print(f"Prompt:'{prompt}'\nAnswer:'{answer}'")
             
             subtask_start_pos = [config.args.src_token_t1, config.args.src_token_t2]
             start_pos = subtask_start_pos[subtask_idx]
@@ -231,12 +290,10 @@ if config.args.comparison_axis == "task":
             )
 
             total_paths = sum(len(paths) for paths in attn_paths.values())
-            print(f"Found {total_paths} paths from position {start_pos}")
-            for src_token, paths in attn_paths.items():
-                print(f"  Token {src_token} ('{tokens[src_token]}'): {len(paths)} paths")
+            #print(f"Found {total_paths} paths from position {start_pos}")
+            #for src_token, paths in attn_paths.items():
+            #    print(f"  Token {src_token} ('{tokens[src_token]}'): {len(paths)} paths")
 
-
-            print("\nCollecting model data for paths...")
             model_data = get_model_for_paths(model, prompt, attn_paths, start_pos)
             
             # We skip the path filtering process here because we already did it in run.py
@@ -245,16 +302,10 @@ if config.args.comparison_axis == "task":
             filtered_paths = torch.load(f"{saved_sample_dir}/{task}_sample_{sample_idx}_paths.pt", weights_only=False)
             print("FILTERED PATHS:", f"{saved_sample_dir}/{task}_sample_{sample_idx}_paths.pt")
             fig_savepath = f"{saved_sample_dir}/path_sim.png"
-            comparison_pair.append([
-                filtered_paths[subtask_idx],
-                model_data['hidden_size'], 
-                model_data['mlp_transformations'],
-                model_data['s_attn_all'],
-                model_data.get('s_ff_all', {})
-                ])
+            append_sample_data(comparison_pair[subtask_idx], filtered_paths[subtask_idx], model_data)
             del model_data
             gc.collect()
-            torch.cuda.empty_cache()
+            empty_cache()
     
 elif config.args.comparison_axis == "model":
         # Task is fixed -  compare across models, i.e. base vs SFT
@@ -271,6 +322,12 @@ elif config.args.comparison_axis == "model":
         for model_idx in config.args.comparison_models:
             print("MODEL IDX:", model_idx, model_count)
             model_selected_samples = selected_samples_per_model[model_idx]
+            src_tokens = [
+                config.args.src_token_t1,
+                config.args.src_token_t2,
+            ]
+
+            per_model_data = new_per_sample_data()
 
             # Load model info separately for each
             model_info = config.all_models[model_idx]
@@ -303,9 +360,9 @@ elif config.args.comparison_axis == "model":
             )
             task_samples = InferenceDataset(task_samples)
 
-            for sample_idx in model_selected_samples:
+            for sample_idx in tqdm(model_selected_samples):
                 prompt, answer, _, _ = task_samples[sample_idx]
-                print(f"Prompt:'{prompt}'\nAnswer:'{answer}'")
+                #print(f"Prompt:'{prompt}'\nAnswer:'{answer}'")
                 
                 subtask_start_pos = [config.args.src_token_t1, config.args.src_token_t2]
                 start_pos = subtask_start_pos[model_count]
@@ -324,31 +381,44 @@ elif config.args.comparison_axis == "model":
                 )
 
                 total_paths = sum(len(paths) for paths in attn_paths.values())
-                print(f"Found {total_paths} paths from position {start_pos}")
-                for src_token, paths in attn_paths.items():
-                    print(f"  Token {src_token} ('{tokens[src_token]}'): {len(paths)} paths")
+                #print(f"Found {total_paths} paths from position {start_pos}")
+                #for src_token, paths in attn_paths.items():
+                #    print(f"  Token {src_token} ('{tokens[src_token]}'): {len(paths)} paths")
 
-
-                print("\nCollecting model data for paths...")
+                #print("\nCollecting model data for paths...")
                 model_data = get_model_for_paths(model, prompt, attn_paths, start_pos)
-                
+
                 # We skip the path filtering process here because we already did it in run.py
                 # Now we just need to load the saved files
-                # The .pt file contains a list of len=2 (=len(subtasks)). Input each item in the list into comparison_pair separately.
-                paths_dir = f"{SCRATCH_ROOT}/experiments/output/path_analysis/{short_name}/{task}/"
-                filtered_paths = torch.load(f"{paths_dir}/{task}_sample_{sample_idx}_paths.pt", weights_only=False)
-                print("FILTERED PATHS:", f"{paths_dir}/{task}_sample_{sample_idx}_paths.pt")
-                fig_savepath = f"{paths_dir}/path_sim.png"
-                comparison_pair.append([
-                    filtered_paths[subtask_idx],   # NOTE: The filtered_paths dict is already saved as [subtask1, subtask2], we need to work around this in the code
-                    model_data['hidden_size'], 
-                    model_data['mlp_transformations'],
-                    model_data['s_attn_all'],
-                    model_data.get('s_ff_all', {})
-                    ])
+                
+
+                if config.args.topk_paths_only:
+                    # We take from the individual {sample_idx}.pt files
+                    paths_dir = f"{SCRATCH_ROOT}/experiments/output/path_analysis/{short_name}/{task}_{subtask}/k={config.args.k}/{sample_idx}"
+                    fig_savepath = f"{paths_dir}/path_sim.png"
+                    #print("PATHS DIR:", paths_dir)
+                    filtered_paths: list = compile_topk_paths_from_token_files(
+                        subtask_dir=paths_dir,
+                        token_idx=src_tokens[model_count],
+                        k=config.args.top_paths_k,
+                    )
+                    append_sample_data(per_model_data, filtered_paths, model_data)
+                else: 
+                    # We take from the combined {subtask}.pt files
+                    # The .pt file contains a list of len=2 (=len(subtasks)). 
+                    # Input each item in the list into comparison_pair separately.
+                    paths_dir = f"{SCRATCH_ROOT}/experiments/output/path_analysis/{short_name}/{task}/"
+                    filtered_paths: list = torch.load(f"{paths_dir}/{task}_sample_{sample_idx}_paths.pt", weights_only=False)
+                    print("FILTERED PATHS:", f"{paths_dir}/{task}_sample_{sample_idx}_paths.pt")
+                    fig_savepath = f"{paths_dir}/path_sim.png"
+                    # The filtered_paths dict is natively saved as [subtask1, subtask2]
+                    # We need to index to get the subtask we want
+                    append_sample_data(per_model_data, filtered_paths[subtask_idx], model_data)
+
                 del model_data
                 gc.collect()
-                torch.cuda.empty_cache()
+                empty_cache()
+            comparison_pair.append(per_model_data)
             model_count += 1
 
 print(f"Begin computing path transformation similarity at src_token 1 {paths_src_token_t1} and src_token 2 {paths_src_token_t2}")
@@ -362,32 +432,44 @@ else:
     layers_A = layers
     layers_B = None
 
-if (len(comparison_pair[0]) > 0 and len(comparison_pair[1]) > 0):
-    if paths_src_token_t1 in comparison_pair[0][0].keys() and paths_src_token_t2 in comparison_pair[1][0].keys():
+def sample_slice(per_sample_data, i):
+    # Pick out sample i from each per-sample field
+    return {key: vals[i] for key, vals in per_sample_data.items()}
 
-        res_dict = get_similarity_between_paths(
-            data_t1=comparison_pair[0],
-            data_t2=comparison_pair[1],
-            src_token_t1=paths_src_token_t1,
-            src_token_t2=paths_src_token_t2,
-            fig_savepath=fig_savepath,
-            model_base=model_base,
-            layers_A=layers_A,
-            layers_B=layers_B,
-            batch_size=5000,
-            start_layer_m1=start_layer_m1,
-            end_layer_m1=end_layer_m1,
-            start_layer_m2=start_layer_m1,
-            end_layer_m2=end_layer_m2,
-            )
-        for key, val in res_dict.items():
-            res_avg[key].append(val)
-    else:
-        print(f"Warning: one of src_token 1 {paths_src_token_t1} or src_token 2 {paths_src_token_t2} (or both) has no high-ranking paths in its task.")
-        print("Tokens for Comparison Item 1:", comparison_pair[0][0].keys())
-        print("Tokens for Comparison Item 2:", comparison_pair[1][0].keys())
-else:
-    print("Warning: No high-ranking paths found for either subtask. Can't compute similarity.")
+# Pair sample i of comparison item A with sample i of comparison item B
+n_pairs = min(len(comparison_pair[0]["paths"]), len(comparison_pair[1]["paths"]))
+if n_pairs == 0:
+    print("Warning: No high-ranking paths found for either comparison item. Can't compute similarity.")
+
+for i in range(n_pairs):
+    data_A = sample_slice(comparison_pair[0], i)
+    data_B = sample_slice(comparison_pair[1], i)
+
+    if paths_src_token_t1 not in data_A["paths"] or paths_src_token_t2 not in data_B["paths"]:
+        print(f"Warning (sample pair {i}): one of src_token 1 {paths_src_token_t1} or src_token 2 {paths_src_token_t2} (or both) has no high-ranking paths.")
+        print("Tokens for Comparison Item 1:", data_A["paths"].keys())
+        print("Tokens for Comparison Item 2:", data_B["paths"].keys())
+        continue
+
+    res_dict = get_similarity_between_paths(
+        data_t1=data_A,
+        data_t2=data_B,
+        src_token_t1=paths_src_token_t1,
+        src_token_t2=paths_src_token_t2,
+        fig_savepath=fig_savepath,
+        model_base=model_base,
+        layers_A=layers_A,
+        layers_B=layers_B,
+        batch_size=5000,
+        start_layer_m1=start_layer_m1,
+        end_layer_m1=end_layer_m1,
+        start_layer_m2=start_layer_m2,
+        end_layer_m2=end_layer_m2,
+        subspace_method=config.args.subspace_method,
+        sketch_seed=config.args.sketch_seed,
+        )
+    for key, val in res_dict.items():
+        res_avg[key].append(val)
 
 torch.save(res_avg, res_avg_path)
 print(f"Saved res_avg to {res_avg_path}.")
@@ -399,9 +481,9 @@ for idx in range(len(res_avg['singular_values'])):
 # Get the average across all samples
 for key in res_avg:
     if key != "ranks":
-        print("KEY:", key, res_avg[key])
-        #res_avg[key] = torch.cat(res_avg[key], 0)
-        res_avg[key] = torch.stack(res_avg[key])
+        # Samples have different numbers of paths, so average within each sample first,
+        # then across samples (each sample weighted equally)
+        res_avg[key] = torch.stack([torch.mean(val) for val in res_avg[key]])
         res_avg[key] = torch.mean(res_avg[key])
         to_file[key] = [res_avg[key].item()]
     if key == "ranks":
@@ -411,7 +493,18 @@ print("RES AVG:", res_avg)
 print("TO FILE:", to_file)
 
 final_df = pd.DataFrame(to_file, columns=to_file.keys())
-final_df.to_csv(full_out_path, sep=",", mode='a', header=header, index=False)
+existing_cols = None if header else list(pd.read_csv(full_out_path, nrows=0).columns)
+if existing_cols is None or existing_cols == list(final_df.columns):
+    final_df.to_csv(full_out_path, sep=",", mode='a', header=header, index=False)
+else:
+    # Columns changed (e.g. a new column was added): rewrite the file with the union of columns
+    # so old rows aren't misaligned. Missing values in old rows are left empty.
+    print(f"Column mismatch with existing {full_out_path}; rewriting with merged columns.")
+    old_df = pd.read_csv(full_out_path)
+    merged_df = pd.concat([old_df, final_df], ignore_index=True)
+    # Use the current column order so later runs can append without rewriting again
+    col_order = list(final_df.columns) + [c for c in old_df.columns if c not in final_df.columns]
+    merged_df[col_order].to_csv(full_out_path, sep=",", index=False)
 
 print(f"Results written to {full_out_path}.")
 

@@ -59,6 +59,9 @@ def create_parser():
     parser.add_argument('--src_token_t2', type=int, default=None)
     parser.add_argument('--comparison_axis', type=str, choices=['model', 'task'], default=None)
     parser.add_argument('--comparison_models', type=int, nargs='+', default=None)
+    parser.add_argument('--top_paths_k', type=int, default=None)
+    parser.add_argument('--topk_paths_only', action="store_true")
+
     # How to get each path transform's top-rank subspace:
     #   shared_sketch: randomized range finder with the same random test matrix for A and B (fast, scales to large hidden sizes)
     #   exact:         full SVD of each matrix (deterministic, but O(n^3) per matrix)
