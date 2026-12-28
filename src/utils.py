@@ -1,6 +1,7 @@
 from transformers import AutoTokenizer, AutoConfig
 from nnsight import LanguageModel
 import torch
+from src.device import DEVICE_MAP
 import gc
 def setup_model(model_path):
     model_type = AutoConfig.from_pretrained(model_path).model_type
@@ -12,7 +13,7 @@ def setup_model(model_path):
             tokenizer.add_special_tokens({'pad_token': '[PAD]'})
 
     lm = LanguageModel(
-        model_path, tokenizer=tokenizer, device_map="cuda:0", attn_implementation="eager"
+        model_path, tokenizer=tokenizer, device_map=DEVICE_MAP, attn_implementation="eager"
     )
     return lm, tokenizer
 

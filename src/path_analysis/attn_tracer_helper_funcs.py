@@ -13,6 +13,7 @@ sys.setrecursionlimit(10000)
 os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 
 import torch
+from src.device import DEVICE, empty_cache
 import torch.nn.functional as F
 from transformers import AutoTokenizer, AutoModelForCausalLM
 from nnsight import LanguageModel
@@ -38,7 +39,7 @@ def main(subtask):
     task_samples = InferenceDataset(task_samples)
     prompt, target, _ = task_samples[config.args.tracing_sample_idx]
 
-    torch.cuda.empty_cache()
+    empty_cache()
     num_layers = lm.model.config.num_hidden_layers
 
 

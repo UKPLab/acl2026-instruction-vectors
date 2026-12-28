@@ -1,5 +1,6 @@
 import gc
 import torch
+from src.device import DEVICE, empty_cache
 import math
 from typing import Tuple, Dict
 import matplotlib.pyplot as plt
