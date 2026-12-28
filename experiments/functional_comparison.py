@@ -309,6 +309,7 @@ if config.args.comparison_axis == "task":
     
 elif config.args.comparison_axis == "model":
         # Task is fixed -  compare across models, i.e. base vs SFT
+        # Each model is split across all visible GPUs
         task = config.args.task
         subtask = config.args.subtask
         subtask_idx = subtask_to_idx[subtask]

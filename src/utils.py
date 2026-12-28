@@ -1,10 +1,43 @@
-from transformers import AutoTokenizer, AutoConfig
+from transformers import AutoModelForCausalLM, AutoTokenizer, AutoConfig
 from nnsight import LanguageModel
 import torch
-from src.device import DEVICE_MAP
 import gc
-def setup_model(model_path):
-    model_type = AutoConfig.from_pretrained(model_path).model_type
+from src.device import MODEL_DEVICES
+
+
+def build_split_device_map(model_config, devices):
+    """
+    Assign equal, contiguous blocks of decoder layers to each device.
+    Embeddings go on the first device; the final norm and LM head go on the last.
+    """
+    with torch.device("meta"):
+        model = AutoModelForCausalLM.from_config(model_config)
+    prefix = model.base_model_prefix
+    first, last = devices[0], devices[-1]
+
+    device_map = {}
+    seen_layers = False
+    for name, module in model.base_model.named_children():
+        if isinstance(module, torch.nn.ModuleList):
+            seen_layers = True
+            n_layers = len(module)
+            for i in range(n_layers):
+                device_map[f"{prefix}.{name}.{i}"] = devices[i * len(devices) // n_layers]
+        else:
+            is_input_side = not seen_layers or "rotary" in name
+            device_map[f"{prefix}.{name}"] = first if is_input_side else last
+
+    # A tied LM head shares its weight with the embeddings, so it has to sit with them
+    head_device = first if model_config.tie_word_embeddings else last
+    for name, _ in model.named_children():
+        if name != prefix:
+            device_map[name] = head_device
+    return device_map
+
+
+def setup_model(model_path, devices=MODEL_DEVICES):
+    """Load a model with its layers split evenly across `devices` (default: all visible GPUs)."""
+    model_config = AutoConfig.from_pretrained(model_path)
     tokenizer = AutoTokenizer.from_pretrained(model_path)
     if tokenizer.pad_token is None:
         if tokenizer.eos_token is not None:
@@ -12,9 +45,22 @@ def setup_model(model_path):
         else:
             tokenizer.add_special_tokens({'pad_token': '[PAD]'})
 
+    if len(devices) > 1:
+        device_map = build_split_device_map(model_config, devices)
+        for d in devices:
+            n_on_device = sum(v == d and k.split(".")[-1].isdigit() for k, v in device_map.items())
+            print(f"  {d}: {n_on_device} layers")
+    else:
+        device_map = devices[0]
+        print(f"  Only one device visible, not splitting: {device_map}")
+
     lm = LanguageModel(
-        model_path, tokenizer=tokenizer, device_map=DEVICE_MAP, attn_implementation="eager"
+        model_path, 
+        tokenizer=tokenizer, 
+        device_map=device_map, 
+        attn_implementation="eager",
     )
+    #print("Model on device: ", next(lm._module.parameters()).device)
     return lm, tokenizer
 
 def get_token_position(prompt: str, subword: str, tokenizer) -> int:

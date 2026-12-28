@@ -182,7 +182,7 @@ def main(subtask):
 
 
 @torch.inference_mode()
-def apply_OV_heads(layer_idx: int, mask_kh: torch.Tensor, layers, hid_size, short_name) -> torch.Tensor:
+def apply_OV_heads(layer_idx: int, mask_kh: torch.Tensor, layers, hid_size, short_name, device=DEVICE) -> torch.Tensor:
 
     layer = layers[layer_idx]
 
@@ -197,7 +197,7 @@ def apply_OV_heads(layer_idx: int, mask_kh: torch.Tensor, layers, hid_size, shor
     num_kv    = getattr(attn.config, "num_key_value_heads", num_heads)
 
     if "pythia" in short_name:
-        vW = get_gptneox_vproj(layer, num_heads) 
+        vW = get_gptneox_vproj(layer, num_heads, device=device)
         oW = layer.attention.dense.weight.detach()
     else:
         vW = attn.v_proj.weight.detach()                 # (H,Hn*D)  (2048, 16*128)
@@ -211,8 +211,8 @@ def apply_OV_heads(layer_idx: int, mask_kh: torch.Tensor, layers, hid_size, shor
     V_heads = vW_3d #vW.view(num_heads, head_dim, lm.model.config.hidden_size)               # (Hn, D, H)
     O_heads = oW.view(hid_size, num_heads, head_dim).permute(1, 0, 2).contiguous()  # (Hn, H, D)
 
-    ov_transformation = torch.einsum("nhd,ndj->nhj", O_heads.to(device=DEVICE),V_heads.to(device=DEVICE))  # V_heads * O_heads
-    full_OV_transform = torch.einsum('N, N H J -> H J', mask_kh.float().to(device=DEVICE), ov_transformation.to(device=DEVICE))
+    ov_transformation = torch.einsum("nhd,ndj->nhj", O_heads.to(device=device),V_heads.to(device=device))  # V_heads * O_heads
+    full_OV_transform = torch.einsum('N, N H J -> H J', mask_kh.float().to(device=device), ov_transformation)
 
     return full_OV_transform.to(device="cpu")  # shape V_heads * O_heads
 
@@ -247,22 +247,24 @@ def apply_edge_vec(layer_idx: int,
                    short_name,
                    ) -> torch.Tensor:
     mask_kh, include_skip = heads_info
+    # Work on the GPU that holds this layer
+    mlp_transformation = mlp_transformations[(layer_idx, target_token)]
+    device = mlp_transformation.device
 
     # Attention
-    ov_transformation = apply_OV_heads(layer_idx, mask_kh, layers, hidden_size, short_name)
+    ov_transformation = apply_OV_heads(layer_idx, mask_kh, layers, hidden_size, short_name, device=device)
     identity = torch.eye(hidden_size, hidden_size) # shape: (D, D)
     diag_s_attn_lyr_tok = torch.diag(s_attn_all[layer_idx][target_token])
     normalization_ov = diag_s_attn_lyr_tok 
 
     if "llama" not in config.short_name:
-        component_1 = torch.mm(normalization_ov.to(device=DEVICE), ov_transformation.to(device=DEVICE)) + identity.to(device=DEVICE) # diagonal matrix
+        component_1 = torch.mm(normalization_ov.to(device=device), ov_transformation.to(device=device)) + identity.to(device=device) # diagonal matrix
     else:
         component_1 = torch.mm(normalization_ov, (ov_transformation + identity)) #normalization(ov_transformation + identity)   # diagonal matrix
 
-    matrix = torch.mm(component_1, matrix.to(device=DEVICE)).to(device="cpu")
+    matrix = torch.mm(component_1, matrix.to(device=device)).to(device="cpu")
 
     # MLP
-    mlp_transformation = mlp_transformations[(layer_idx, target_token)]
 
     if layer_idx in s_ff_all:
         # The model has post-feedforward layernorm
@@ -271,7 +273,7 @@ def apply_edge_vec(layer_idx: int,
 
         if "llama" not in config.short_name:
             # (normalization * mlp_transformation) + identity
-            component_1_mlp = torch.mm(normalization_mlp.to(device=DEVICE), mlp_transformation.to(device=DEVICE)) + identity.to(device=DEVICE)
+            component_1_mlp = torch.mm(normalization_mlp.to(device=device), mlp_transformation.to(device=device)) + identity.to(device=device)
         else:
             # normalization * (mlp_transformation + identity)
             component_1_mlp = torch.mm(normalization_mlp, (mlp_transformation + identity))
@@ -280,7 +282,7 @@ def apply_edge_vec(layer_idx: int,
         # TODO: Do we still need to add the identity in this case?
         component_1_mlp = mlp_transformation
 
-    matrix = torch.mm(component_1_mlp, matrix.to(device=DEVICE)).to(device="cpu")
+    matrix = torch.mm(component_1_mlp, matrix.to(device=device)).to(device="cpu")
 
     return matrix
 

@@ -2,9 +2,11 @@ import gc
 from collections import defaultdict
 
 import torch
-from src.device import DEVICE, empty_cache, memory_allocated
 import torch.nn.functional as F
 from tqdm import tqdm
+
+from src.device import DEVICE, compute_device, empty_cache, memory_allocated
+
 
 def get_attn_paths(model, prompt, prompt_tokens, k, start_pos, end_pos=-1):
     seq_len = len(prompt_tokens)
@@ -93,15 +95,15 @@ def get_attn_paths(model, prompt, prompt_tokens, k, start_pos, end_pos=-1):
     all_paths = {}
     for s in range(start_pos, end_pos):
         all_paths[s] = enumerate_paths_from(s)
-    print("ALL PATHS KEYS:", all_paths.keys())
+    #print("ALL PATHS KEYS:", all_paths.keys())
     return all_paths
 
-def get_gptneox_vproj(layer, num_heads):
+def get_gptneox_vproj(layer, num_heads, device=DEVICE):
     # GPT-Neox combines q,k,v computations into one matrix; need to extract the v
     # GPT-NeoX fuses q,k,v into one matrix, with rows grouped per head as
     # [q_head | k_head | v_head] - i.e. (num_heads, 3 * head_size, hidden).
     # V is the last head_size rows of each group; note this is NOT chunk(3, dim=0)[2].
-    layer_qkv_per_head = layer.attention.query_key_value.weight.detach().clone().to(DEVICE)
+    layer_qkv_per_head = layer.attention.query_key_value.weight.detach().clone().to(device)
     hidden = layer.attention.query_key_value.in_features
     head_size = hidden // num_heads
 
@@ -117,7 +119,7 @@ def get_model_for_paths(model, prompt, paths, start_pos=None):
     else:
         model_arch = model.model
 
-    print("MODEL:", model)
+    #print("MODEL:", model)
 
     config = model_arch.config
     num_layers = config.num_hidden_layers
@@ -219,46 +221,51 @@ def get_model_for_paths(model, prompt, paths, start_pos=None):
 
     accessed_layers = set(layer_idx for layer_idx, _ in accessed_positions)
 
+    # Everything belonging to a layer stays on the GPU that holds the layer
+    layer_devices = {}
+
     for layer_idx in accessed_layers:
         layer = model_arch.layers[layer_idx]
+        device = compute_device(layer.post_attention_layernorm.weight)
+        layer_devices[layer_idx] = device
 
         # MLP weights needed for folding
         mlp_weights[layer_idx] = {
             'up_proj': (
-                layer.mlp.up_proj.weight.detach().clone().to(DEVICE) if model_type != "gpt_neox" else
-                layer.mlp.dense_h_to_4h.weight.detach().clone().to(DEVICE)
+                layer.mlp.up_proj.weight.detach().clone().to(device) if model_type != "gpt_neox" else
+                layer.mlp.dense_h_to_4h.weight.detach().clone().to(device)
             ),
             'down_proj': (
-                layer.mlp.down_proj.weight.detach().clone().to(DEVICE) if model_type != "gpt_neox" else
-                layer.mlp.dense_4h_to_h.weight.detach().clone().to(DEVICE)
+                layer.mlp.down_proj.weight.detach().clone().to(device) if model_type != "gpt_neox" else
+                layer.mlp.dense_4h_to_h.weight.detach().clone().to(device)
             ),
             'act_fn': layer.mlp.act_fn if model_type != "gpt_neox" else layer.mlp.act
         }
         # Only need gate_proj for certain models
         if model_type not in ["llama", "gpt_neox"]:
-            mlp_weights[layer_idx]['gate_proj'] = layer.mlp.gate_proj.weight.detach().clone().to(DEVICE)
+            mlp_weights[layer_idx]['gate_proj'] = layer.mlp.gate_proj.weight.detach().clone().to(device)
 
         # Attention projection weights
         if model_type == "gpt_neox":
             attention_weights[layer_idx] = {
-                'o_proj': layer.attention.dense.weight.detach().clone().to(DEVICE),  # o_proj is called 'dense' in gpt_neox
-                'v_proj': get_gptneox_vproj(layer, num_heads = model_arch.config.num_attention_heads) 
+                'o_proj': layer.attention.dense.weight.detach().clone().to(device),  # o_proj is called 'dense' in gpt_neox
+                'v_proj': get_gptneox_vproj(layer, num_heads = model_arch.config.num_attention_heads, device=device)
             }
         else:
             attention_weights[layer_idx] = {
-                'o_proj': layer.self_attn.o_proj.weight.detach().clone().to(DEVICE),
-                'v_proj': layer.self_attn.v_proj.weight.detach().clone().to(DEVICE),
+                'o_proj': layer.self_attn.o_proj.weight.detach().clone().to(device),
+                'v_proj': layer.self_attn.v_proj.weight.detach().clone().to(device),
             }
         # Layer norm weights
         layer_norm_weights[layer_idx] = {
-            'post_attention': layer.post_attention_layernorm.weight.detach().clone().to(DEVICE)
+            'post_attention': layer.post_attention_layernorm.weight.detach().clone().to(device)
         }
         # Add input_layernorm if it exists (Llama, GPT-Neox)
         if hasattr(layer, 'input_layernorm'):
-            layer_norm_weights[layer_idx]['input'] = layer.input_layernorm.weight.detach().clone().to(DEVICE)
+            layer_norm_weights[layer_idx]['input'] = layer.input_layernorm.weight.detach().clone().to(device)
         # Add post_feedforward if it exists (OLMo2)
         if hasattr(layer, 'post_feedforward_layernorm'):
-            layer_norm_weights[layer_idx]['post_feedforward'] = layer.post_feedforward_layernorm.weight.detach().clone().to(DEVICE)
+            layer_norm_weights[layer_idx]['post_feedforward'] = layer.post_feedforward_layernorm.weight.detach().clone().to(device)
 
     # Convert proxy activations to GPU tensors with detach to break autograd graph
     X_embed_tensor = X_embed.detach().to(DEVICE)
@@ -272,27 +279,27 @@ def get_model_for_paths(model, prompt, paths, start_pos=None):
 
     in_norm_tensors = {}
     for layer_idx, proxy in in_norm_inputs:
-        in_norm_tensors[layer_idx] = proxy.detach().to(DEVICE)
+        in_norm_tensors[layer_idx] = proxy.detach().to(layer_devices[layer_idx])
     del in_norm_inputs  # Delete proxy list
 
     pa_norm_tensors = {}
     for layer_idx, proxy in pa_norm_inputs:
-        pa_norm_tensors[layer_idx] = proxy.detach().to(DEVICE)
+        pa_norm_tensors[layer_idx] = proxy.detach().to(layer_devices[layer_idx])
     del pa_norm_inputs  # Delete proxy list
 
     ff_norm_tensors = {}
     for layer_idx, proxy in ff_norm_inputs:
-        ff_norm_tensors[layer_idx] = proxy.detach().to(DEVICE)
+        ff_norm_tensors[layer_idx] = proxy.detach().to(layer_devices[layer_idx])
     del ff_norm_inputs  # Delete proxy list
 
     mlp_gate_tensors = {}
     for layer_idx, proxy in mlp_gate_outputs:
-        mlp_gate_tensors[layer_idx] = proxy.detach().to(DEVICE)
+        mlp_gate_tensors[layer_idx] = proxy.detach().to(layer_devices[layer_idx])
     del mlp_gate_outputs  # Delete proxy list
 
     mlp_input_tensors = {}
     for layer_idx, proxy in mlp_inputs:
-        mlp_input_tensors[layer_idx] = proxy.detach().to(DEVICE)
+        mlp_input_tensors[layer_idx] = proxy.detach().to(layer_devices[layer_idx])
     del mlp_inputs  # Delete proxy list
 
     # Get final layer norm weight and LM head weight before deleting model
@@ -305,7 +312,9 @@ def get_model_for_paths(model, prompt, paths, start_pos=None):
 
     # Delete entire model from GPU to save memory
     # First move the underlying model to CPU
-    if hasattr(model, 'model'):
+    # (not when it is split over several GPUs: that would break the next forward pass)
+    is_split = len(set(getattr(model._model, "hf_device_map", {}).values())) > 1
+    if hasattr(model, 'model') and not is_split:
         model_arch = model_arch.cpu()
 
     # Delete the tokenizer if it exists
@@ -338,7 +347,7 @@ def get_model_for_paths(model, prompt, paths, start_pos=None):
         def layer_norm_linearization(self, weight, x, eps=1e-05):
             """LayerNorm linearization"""
             # formula: ((x-E(x)) * (var(x) + eps).rsqrt() * (y + B))
-            layer_norm = torch.nn.LayerNorm(x.shape[-1], device=DEVICE)
+            layer_norm = torch.nn.LayerNorm(x.shape[-1], device=x.device)
             scale = layer_norm(x)
 
             # Alternative implementation: 
@@ -526,6 +535,11 @@ def _compute_path_transformations_generic(paths, model_data, model_base, batch_s
     s_in_all = model_data['s_in_all']
     s_attn_all = model_data['s_attn_all']
     s_ff_all = model_data.get('s_ff_all', {})
+    # Per-layer data lives on its layer's GPU; path_data is accumulated on DEVICE
+    s_in_all, s_attn_all, s_ff_all = (
+        {layer: {tok: vec.to(DEVICE) for tok, vec in toks.items()} for layer, toks in s_all.items()}
+        for s_all in (s_in_all, s_attn_all, s_ff_all)
+    )
     s_final_all = model_data['s_final_all']
     X_embed = model_data['X_embed']
     true_logits = model_data['true_logits']
@@ -715,7 +729,7 @@ def _compute_path_transformations_generic(paths, model_data, model_base, batch_s
                 if (current_layer, tgt) not in mlp_transformations:
                     continue
 
-                mlp = mlp_transformations[(current_layer, tgt)]
+                mlp = mlp_transformations[(current_layer, tgt)].to(DEVICE)
                 group_data = batch_data[group_indices]
 
                 if model_type == "llama":
