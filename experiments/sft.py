@@ -6,31 +6,60 @@ import torch
 from datasets import load_dataset
 from dotenv import load_dotenv
 from transformers import AutoModelForCausalLM, AutoTokenizer, logging
-from trl import SFTConfig, SFTTrainer, clone_chat_template
+from trl import SFTConfig, SFTTrainer
 
 import wandb
-from src import PROJECT_ROOT, config
+from src import PROJECT_ROOT, SCRATCH_ROOT, config
 from src.data import model_to_dataset
 
 load_dotenv()
 torch.set_printoptions(threshold=10_000)
 
+# Write processed dataset to scratch partition to handle large file size
+hf_cache_root = SCRATCH_ROOT / ".cache" / "huggingface"
+tmp_root = SCRATCH_ROOT / ".tmp"
+for path in (hf_cache_root, tmp_root, hf_cache_root / "datasets", hf_cache_root / "transformers"):
+    path.mkdir(parents=True, exist_ok=True)
+
+os.environ["HF_HOME"] = str(hf_cache_root)
+os.environ["HF_DATASETS_CACHE"] = str(hf_cache_root / "datasets")
+os.environ["TRANSFORMERS_CACHE"] = str(hf_cache_root / "transformers")
+os.environ["TMPDIR"] = str(tmp_root)
+os.environ["TMP"] = str(tmp_root)
+os.environ["TEMP"] = str(tmp_root)
+
 device = torch.device("cuda" if torch.cuda.is_available() else "mps")
 wandb.login(key=os.getenv("WANDB_KEY"))
 logging.set_verbosity_info()
 
-
 saved_model_name = time.strftime("%Y%m%d_%H%M%S", time.localtime())
-out_dir = PROJECT_ROOT / "experiments/saved_models" / saved_model_name
+out_dir = SCRATCH_ROOT / "experiments/saved_models" / saved_model_name
 os.makedirs(out_dir, exist_ok=True)
 
-model = AutoModelForCausalLM.from_pretrained(config.model_name, device_map="auto")
-tokenizer = AutoTokenizer.from_pretrained(config.model_name, use_fast=True)
+model = AutoModelForCausalLM.from_pretrained(
+    config.model_name,
+    device_map="auto",
+    cache_dir=str(hf_cache_root),
+)
+tokenizer = AutoTokenizer.from_pretrained(
+    config.model_name,
+    use_fast=True,
+    cache_dir=str(hf_cache_root),
+)
 
 # Need to supplement some tokenizers (e.g. Pythia) with a chat template
 # This lets SFTTrainer properly process the dataset's user/assistant chat template
 if "pythia" in config.short_name:
-    model, tokenizer, added_tokens = clone_chat_template(model, tokenizer, "Qwen/Qwen3-0.6B")
+    # Manually set chat template to avoid partial wrapping issues with clone_chat_template
+    source_tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen3-0.6B")
+    tokenizer.chat_template = source_tokenizer.get_chat_template()
+    # Add special tokens from source if needed
+    special_tokens = {}
+    if hasattr(source_tokenizer, 'eos_token') and source_tokenizer.eos_token:
+        special_tokens['eos_token'] = source_tokenizer.eos_token
+    if special_tokens:
+        tokenizer.add_special_tokens(special_tokens)
+        model.resize_token_embeddings(len(tokenizer))
 
 resume_checkpoint = False
 dataset_name = model_to_dataset[config.short_name]
@@ -45,12 +74,10 @@ run = wandb.init(
     },
 )
 
-# Prepare Train Data
 raw_train = dataset["train"].shuffle()
 if config.args.num_train:
     indices = [i for i in range(config.args.num_train)]
     raw_train = raw_train.select(indices)
-
 
 if resume_checkpoint:
     orig_run_name = config.args.run_name
@@ -66,12 +93,11 @@ if resume_checkpoint:
         config.path + "/saved_models/" + config.args.continue_from_trained
     )
 else:
-    
-    out_dir = PROJECT_ROOT / "experiments/saved_models" / saved_model_name
+    out_dir = SCRATCH_ROOT / "experiments/saved_models" / saved_model_name
     os.makedirs(out_dir, exist_ok=True)
     orig_checkpoint_dir = False
 
-# Prepare Val Data
+
 indices_val = [i for i in range(2)]
 
 training_args = SFTConfig(
@@ -84,17 +110,20 @@ training_args = SFTConfig(
     # evaluation_strategy="steps",
     # eval_steps=0.1,
     per_device_eval_batch_size=1,
+    per_device_train_batch_size=config.args.batch_size,
     disable_tqdm=False,
     num_train_epochs=config.args.num_epochs,
     assistant_only_loss=True,
     logging_steps=0.1,
     output_dir=out_dir,
     report_to="wandb",
-    per_device_train_batch_size=config.args.batch_size,
     warmup_ratio=0.03,
     group_by_length=True,
     gradient_checkpointing=True,
     packing=False,
+    save_strategy="epoch",
+    learning_rate=config.args.learn_rate,
+    loss_type="nll",  # Avoid chunked_nll which has a bug in TRL 1.11.0 with partial-wrapped forward
 )
 
 run_info = {
@@ -103,6 +132,7 @@ run_info = {
     "model_name": config.short_name,
     "dataset": dataset_name,
     "epochs": config.args.num_epochs,
+    "learn_rate": config.args.learn_rate,
     "num_train": config.args.num_train,
     "batch_size": config.args.batch_size,
     "device": device,
@@ -117,16 +147,6 @@ trainer = SFTTrainer(
 )
 
 print("Begin training.")
-
-"""for batch in trainer.get_train_dataloader():
-    print("BATCH PRINTOUT:")
-    inputs = batch["input_ids"][0]
-    printed_inputs = tokenizer.convert_ids_to_tokens(inputs)
-    print("INPUT IDS:", printed_inputs)
-
-    labels = batch["labels"][0]
-    print("LABELS:", labels)
-    break"""
 
 trainer.train(resume_from_checkpoint=orig_checkpoint_dir)
 
