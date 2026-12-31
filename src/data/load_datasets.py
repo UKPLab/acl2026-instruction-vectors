@@ -1,12 +1,12 @@
 from src import config
-from datasets import Dataset, load_dataset, disable_caching
+import datasets
 import os
 import numpy as np
 import pandas as pd
 import string
 import torch.utils.data
 
-disable_caching()
+datasets.disable_caching()
 
 
 class BigBenchTask:
@@ -49,7 +49,7 @@ class BigBenchTask:
     def get_varied_instructions(self):
         data_dir = os.path.join(os.path.dirname(__file__), "local_tasks", "varied_instructions", f"{self.task_name}_rephrased.csv")
         df = pd.read_csv(data_dir)
-        d = Dataset.from_pandas(df)
+        d = datasets.Dataset.from_pandas(df)
 
         return d["instruction"]
     
@@ -192,7 +192,7 @@ class BigBenchTask:
                      "split": "train", 
                      "name": self.task_name,
                      }
-        d = load_dataset(**args_dict)
+        d = datasets.load_dataset(**args_dict)
         if self.task_name == "implicatures":
             d = d.map(self._preprocess_implicatures)
         elif self.task_name == "irony_identification":
@@ -279,7 +279,7 @@ class CsvTask:
     def get_varied_instructions(self):
         data_dir = os.path.join(os.path.dirname(__file__), "local_tasks", "varied_instructions", f"{self.subtask}_rephrased.csv")
         df = pd.read_csv(data_dir)
-        d = Dataset.from_pandas(df)
+        d = datasets.Dataset.from_pandas(df)
         return d["instruction"]
     
     def get_varied_label_space(self):
@@ -365,7 +365,7 @@ class CsvTask:
     def load_test(self):
         data_dir = os.path.join(os.path.dirname(__file__), "local_tasks", f"{self.base_query}.csv")
         df = pd.read_csv(data_dir)
-        d = Dataset.from_pandas(df)
+        d = datasets.Dataset.from_pandas(df)
         d = d.map(self._format_with_instruction)
 
         if self.sample_start is not None:
